@@ -1,3 +1,4 @@
+use iced::widget::column;
 use iced::{Color, Element, Fill, Font, font};
 use iced_selection::{rich_text, span, text};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -21,6 +22,7 @@ struct PreviewSpan {
     emphasis: bool,
     strikethrough: bool,
     code: bool,
+    mono: bool,
     link: Option<String>,
     muted: bool,
 }
@@ -32,6 +34,7 @@ struct SpanStyle {
     emphasis: bool,
     strikethrough: bool,
     code: bool,
+    mono: bool,
     link: Option<String>,
     muted: bool,
 }
@@ -39,6 +42,16 @@ struct SpanStyle {
 #[derive(Debug, Clone, Copy)]
 struct ListState {
     next: Option<u64>,
+}
+
+/// Cells captured while a Markdown table is parsed, so the whole grid can be
+/// rendered as aligned monospace columns instead of a run-on line.
+#[derive(Default)]
+struct TableData {
+    header: Vec<String>,
+    rows: Vec<Vec<String>>,
+    row: Vec<String>,
+    cell: String,
 }
 
 impl Document {
@@ -51,9 +64,43 @@ impl Document {
         let mut document = Self::default();
         let mut style = SpanStyle::default();
         let mut lists = Vec::<ListState>::new();
-        let mut table_cell = 0usize;
+        let mut table: Option<TableData> = None;
+        let mut in_table_head = false;
+        // The bullet/number of a list item is held back until we know whether the
+        // item is a task (`- [ ]`), so a task shows a checkbox instead of a bullet.
+        let mut pending_item: Option<String> = None;
 
         for event in Parser::new_ext(markdown, options) {
+            // While inside a table we only accumulate text into the current cell;
+            // the grid is laid out once the table ends.
+            if let Some(data) = table.as_mut() {
+                match event {
+                    Event::Start(Tag::TableHead) => in_table_head = true,
+                    Event::Start(Tag::TableRow) | Event::Start(Tag::TableCell) => {}
+                    Event::End(TagEnd::TableCell) => {
+                        data.row
+                            .push(std::mem::take(&mut data.cell).trim().to_owned());
+                    }
+                    Event::End(TagEnd::TableHead) => {
+                        data.header = std::mem::take(&mut data.row);
+                        in_table_head = false;
+                    }
+                    Event::End(TagEnd::TableRow) => {
+                        if !in_table_head {
+                            data.rows.push(std::mem::take(&mut data.row));
+                        }
+                    }
+                    Event::End(TagEnd::Table) => {
+                        let data = table.take().expect("table in progress");
+                        document.push_table(&data);
+                    }
+                    Event::Text(value) | Event::Code(value) => data.cell.push_str(&value),
+                    Event::SoftBreak | Event::HardBreak => data.cell.push(' '),
+                    _ => {}
+                }
+                continue;
+            }
+
             match event {
                 Event::Start(tag) => match tag {
                     Tag::Heading { level, .. } => style.heading = Some(heading_level(level)),
@@ -78,24 +125,20 @@ impl Document {
                         } else {
                             "• ".to_owned()
                         };
-                        document.push_plain(format!("{indent}{marker}"));
+                        // Defer emitting the marker: a TaskListMarker may replace it.
+                        pending_item = Some(format!("{indent}{marker}"));
                     }
                     Tag::BlockQuote(_) => document.push_muted("│ "),
-                    Tag::TableRow => table_cell = 0,
-                    Tag::TableCell => {
-                        if table_cell > 0 {
-                            document.push_muted("  │  ");
-                        }
-                        table_cell += 1;
-                    }
+                    Tag::Table(_) => table = Some(TableData::default()),
                     Tag::FootnoteDefinition(label) => {
                         document.push_muted(format!("[{label}] "));
                     }
                     Tag::DefinitionListDefinition => document.push_muted("  "),
                     Tag::Paragraph
                     | Tag::HtmlBlock
-                    | Tag::Table(_)
                     | Tag::TableHead
+                    | Tag::TableRow
+                    | Tag::TableCell
                     | Tag::MetadataBlock(_)
                     | Tag::DefinitionList
                     | Tag::DefinitionListTitle => {}
@@ -106,12 +149,17 @@ impl Document {
                         document.newlines(2);
                         style.heading = None;
                     }
-                    TagEnd::Item | TagEnd::TableRow => document.newlines(1),
+                    TagEnd::Item => {
+                        if let Some(pending) = pending_item.take() {
+                            document.push_plain(pending);
+                        }
+                        document.newlines(1);
+                    }
                     TagEnd::CodeBlock => {
                         document.newlines(2);
                         style.code = false;
                     }
-                    TagEnd::Table | TagEnd::BlockQuote(_) => {
+                    TagEnd::BlockQuote(_) => {
                         document.newlines(2);
                     }
                     TagEnd::Strong => style.strong = false,
@@ -126,13 +174,23 @@ impl Document {
                     | TagEnd::DefinitionListDefinition
                     | TagEnd::DefinitionListTitle => document.newlines(1),
                     TagEnd::HtmlBlock
+                    | TagEnd::Table
                     | TagEnd::TableHead
+                    | TagEnd::TableRow
                     | TagEnd::TableCell
                     | TagEnd::MetadataBlock(_)
                     | TagEnd::DefinitionList => {}
                 },
-                Event::Text(value) => document.push(value.into_string(), &style),
+                Event::Text(value) => {
+                    if let Some(pending) = pending_item.take() {
+                        document.push_plain(pending);
+                    }
+                    document.push(value.into_string(), &style);
+                }
                 Event::Code(value) => {
+                    if let Some(pending) = pending_item.take() {
+                        document.push_plain(pending);
+                    }
                     let mut inline = style.clone();
                     inline.code = true;
                     document.push(value.into_string(), &inline);
@@ -155,7 +213,15 @@ impl Document {
                     document.newlines(2);
                 }
                 Event::TaskListMarker(done) => {
-                    document.push_muted(if done { "☑ " } else { "☐ " });
+                    // Replace the deferred bullet with its indentation + a checkbox.
+                    if let Some(pending) = pending_item.take() {
+                        let indent = pending
+                            .chars()
+                            .take_while(|c| c.is_whitespace())
+                            .collect::<String>();
+                        document.push_plain(indent);
+                    }
+                    document.push_muted(if done { "[x] " } else { "[ ] " });
                 }
             }
         }
@@ -168,17 +234,41 @@ impl Document {
 
     pub fn view(&self, query: &str) -> Element<'_, String> {
         let query = query.trim();
-        let spans = self
-            .spans
-            .iter()
-            .flat_map(|source| styled_spans(source, query))
-            .collect::<Vec<_>>();
-        rich_text(spans)
-            .on_link_click(|url| url)
-            .size(14)
-            .line_height(1.55)
-            .width(Fill)
-            .into()
+
+        // `iced_selection` positions the selection using a single line height per
+        // widget, so mixing heading sizes (27/23/20px) with body text (14px) in
+        // one `rich_text` drifts the highlight away from the cursor. Group spans
+        // into runs of a uniform size and render each run as its own widget, so
+        // every widget keeps one line height and the selection stays aligned.
+        let mut blocks = column![].width(Fill).spacing(0);
+        let mut index = 0;
+        while index < self.spans.len() {
+            let level = self.spans[index].heading;
+            let mut end = index + 1;
+            while end < self.spans.len() && self.spans[end].heading == level {
+                end += 1;
+            }
+            let spans = self.spans[index..end]
+                .iter()
+                .flat_map(|source| styled_spans(source, query))
+                .collect::<Vec<_>>();
+            let base_size = level.map(heading_size).unwrap_or(14.0);
+            blocks = blocks.push(
+                rich_text(spans)
+                    .on_link_click(|url| url)
+                    .size(base_size)
+                    .line_height(1.55)
+                    .width(Fill)
+                    // Match the editor's amber selection; the default theme colour
+                    // is nearly invisible on the dark preview background.
+                    .style(|_| iced_selection::text::Style {
+                        color: None,
+                        selection: Color::from_rgba(1.0, 0.78, 0.60, 0.42),
+                    }),
+            );
+            index = end;
+        }
+        blocks.into()
     }
 
     fn push(&mut self, text: impl Into<String>, style: &SpanStyle) {
@@ -193,6 +283,7 @@ impl Document {
             emphasis: style.emphasis,
             strikethrough: style.strikethrough,
             code: style.code,
+            mono: style.mono,
             link: style.link.clone(),
             muted: style.muted,
         });
@@ -200,6 +291,91 @@ impl Document {
 
     fn push_plain(&mut self, text: impl Into<String>) {
         self.push(text, &SpanStyle::default());
+    }
+
+    /// Renders a table as aligned monospace columns so headers and rows line up.
+    fn push_table(&mut self, data: &TableData) {
+        let columns = data
+            .header
+            .len()
+            .max(data.rows.iter().map(Vec::len).max().unwrap_or(0));
+        if columns == 0 {
+            return;
+        }
+        let mut widths = vec![0usize; columns];
+        let mut measure = |cells: &[String]| {
+            for (index, cell) in cells.iter().enumerate() {
+                widths[index] = widths[index].max(cell.chars().count());
+            }
+        };
+        measure(&data.header);
+        for row in &data.rows {
+            measure(row);
+        }
+
+        let pad = |cells: &[String]| {
+            (0..columns)
+                .map(|index| {
+                    let cell = cells.get(index).map(String::as_str).unwrap_or("");
+                    let width = widths[index];
+                    let gap = width - cell.chars().count();
+                    format!("{cell}{}", " ".repeat(gap))
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let mono = SpanStyle {
+            mono: true,
+            ..SpanStyle::default()
+        };
+        let muted_mono = SpanStyle {
+            mono: true,
+            muted: true,
+            ..SpanStyle::default()
+        };
+
+        // Horizontal border such as `├─────┼─────┤`, reused for top/middle/bottom.
+        let border = |left: &str, mid: &str, right: &str| {
+            let segments = widths
+                .iter()
+                .map(|width| "─".repeat(width + 2))
+                .collect::<Vec<_>>()
+                .join(mid);
+            format!("{left}{segments}{right}")
+        };
+        let has_header = !data.header.iter().all(|cell| cell.trim().is_empty());
+
+        // Blank line before the framed table so it reads as its own block.
+        self.newlines(2);
+        self.push(border("┌", "┬", "┐"), &muted_mono);
+        self.push_plain("\n");
+        if has_header {
+            let header = SpanStyle {
+                strong: true,
+                ..mono.clone()
+            };
+            self.push_row(&pad(&data.header), &header, &muted_mono);
+            self.push(border("├", "┼", "┤"), &muted_mono);
+            self.push_plain("\n");
+        }
+        for row in &data.rows {
+            self.push_row(&pad(row), &mono, &muted_mono);
+        }
+        self.push(border("└", "┴", "┘"), &muted_mono);
+        self.newlines(2);
+    }
+
+    /// Emits one framed table row: `│ col │ col │` with cells padded already.
+    fn push_row(&mut self, cells: &[String], cell_style: &SpanStyle, frame: &SpanStyle) {
+        self.push("│ ", frame);
+        for (index, cell) in cells.iter().enumerate() {
+            if index > 0 {
+                self.push(" │ ", frame);
+            }
+            self.push(cell.clone(), cell_style);
+        }
+        self.push(" │", frame);
+        self.push_plain("\n");
     }
 
     fn push_muted(&mut self, text: impl Into<String>) {
@@ -256,7 +432,7 @@ fn styled_span(
     source: &PreviewSpan,
     highlighted: bool,
 ) -> text::Span<'static, String, Font> {
-    let mut font = if source.code {
+    let mut font = if source.code || source.mono {
         Font::MONOSPACE
     } else {
         Font::DEFAULT
@@ -283,13 +459,7 @@ fn styled_span(
         })
         .strikethrough(source.strikethrough);
     if let Some(level) = source.heading {
-        result = result.size(match level {
-            1 => 27,
-            2 => 23,
-            3 => 20,
-            4 => 17,
-            _ => 15,
-        });
+        result = result.size(heading_size(level));
     }
     if source.code {
         result = result.background(CODE_BACKGROUND).padding([1, 3]);
@@ -317,6 +487,17 @@ fn heading_level(level: HeadingLevel) -> u8 {
     }
 }
 
+/// Font size, in pixels, used for each heading level in the preview.
+fn heading_size(level: u8) -> f32 {
+    match level {
+        1 => 27.0,
+        2 => 23.0,
+        3 => 20.0,
+        4 => 17.0,
+        _ => 15.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Document;
@@ -333,6 +514,41 @@ mod tests {
         assert!(text.contains("│"));
         assert!(text.contains("one"));
         assert!(text.contains("two"));
+    }
+
+    #[test]
+    fn table_header_and_rows_sit_on_their_own_lines_and_align() {
+        let document =
+            Document::parse("| Key | Value |\n|---|---|\n| Hub | https://x |\n| Front | abc |");
+        let text = document
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect::<String>();
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        // Header and the two body rows each own a line.
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Key") && line.contains("Value"))
+        );
+        assert!(lines.iter().any(|line| line.contains("Hub")));
+        assert!(lines.iter().any(|line| line.contains("Front")));
+        // The header must not be glued to the first body row.
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("Key") && line.contains("Hub"))
+        );
+        // Columns are padded so the frame lines up across rows.
+        let hub = lines.iter().find(|line| line.contains("Hub")).unwrap();
+        let front = lines.iter().find(|line| line.contains("Front")).unwrap();
+        assert_eq!(hub.find('│'), front.find('│'));
+        // The grid is framed with box-drawing borders.
+        assert!(text.contains('┌') && text.contains('┐') && text.contains('└'));
     }
 
     #[test]

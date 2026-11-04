@@ -23,17 +23,18 @@ use crate::theme::{
     TEXT,
 };
 
-const SIDEBAR_DEFAULT_WIDTH: f32 = 320.0;
-const SIDEBAR_MIN_WIDTH: f32 = 240.0;
+const SIDEBAR_DEFAULT_WIDTH: f32 = 260.0;
+const SIDEBAR_MIN_WIDTH: f32 = 210.0;
 const SIDEBAR_MAX_WIDTH: f32 = 540.0;
 const SIDEBAR_COLLAPSED_WIDTH: f32 = 52.0;
 const SIDEBAR_RESIZE_WIDTH: f32 = 5.0;
 const TREE_INDENT: f32 = 16.0;
 const TREE_CHEVRON_WIDTH: f32 = 16.0;
 const TREE_LEADING_WIDTH: f32 = 20.0;
+const TREE_NOTE_ICON_WIDTH: f32 = 30.0;
 const TREE_ACTION_WIDTH: f32 = 28.0;
 const TREE_ROW_PADDING_X: u16 = 8;
-const INSPECTOR_WIDTH: f32 = 300.0;
+const INSPECTOR_WIDTH: f32 = 260.0;
 const INSPECTOR_COLLAPSED_WIDTH: f32 = 52.0;
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(650);
 const PREVIEW_DELAY: Duration = Duration::from_millis(140);
@@ -163,44 +164,61 @@ struct PreviewSource {
     markdown: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Default)]
+struct SearchHighlightSettings {
+    query: String,
+    /// The currently focused match as (line, start_byte, end_byte), painted
+    /// more strongly than the other matches so the user sees where they are.
+    active: Option<(usize, usize, usize)>,
+}
+
 #[derive(Debug, Clone)]
 struct SearchHighlighter {
     query: String,
-    current_line: usize,
+    active: Option<(usize, usize, usize)>,
+    line: usize,
 }
 
 impl iced::advanced::text::Highlighter for SearchHighlighter {
-    type Settings = String;
-    type Highlight = ();
-    type Iterator<'a> = std::vec::IntoIter<(std::ops::Range<usize>, ())>;
+    type Settings = SearchHighlightSettings;
+    type Highlight = bool;
+    type Iterator<'a> = std::vec::IntoIter<(std::ops::Range<usize>, bool)>;
 
     fn new(settings: &Self::Settings) -> Self {
         Self {
-            query: settings.clone(),
-            current_line: 0,
+            query: settings.query.clone(),
+            active: settings.active,
+            line: 0,
         }
     }
 
     fn update(&mut self, settings: &Self::Settings) {
-        self.query.clone_from(settings);
-        self.current_line = 0;
+        self.query.clone_from(&settings.query);
+        self.active = settings.active;
+        self.line = 0;
     }
 
     fn change_line(&mut self, line: usize) {
-        self.current_line = line;
+        self.line = line;
     }
 
     fn highlight_line(&mut self, line: &str) -> Self::Iterator<'_> {
-        self.current_line += 1;
+        let current = self.line;
+        self.line += 1;
+        let active = self.active;
         searchable_markdown::case_insensitive_ranges(line, &self.query)
             .into_iter()
-            .map(|range| (range, ()))
+            .map(|range| {
+                let is_active = active
+                    .is_some_and(|(l, s, e)| l == current && s == range.start && e == range.end);
+                (range, is_active)
+            })
             .collect::<Vec<_>>()
             .into_iter()
     }
 
     fn current_line(&self) -> usize {
-        self.current_line
+        self.line
     }
 }
 
@@ -300,8 +318,6 @@ enum Message {
     Saved(Uuid, u64, Result<MutationResult, String>),
     HoverNote(Option<Uuid>),
     HoverFolder(Option<String>),
-    HoverNoteSelector(Option<Uuid>),
-    HoverFolderSelector(Option<String>),
     HoverFolderNest(Option<String>),
     HoverRootDrop(bool),
     ToggleFolderExpanded(String),
@@ -369,8 +385,6 @@ struct Notiz {
     note_creator_folder: String,
     hovered_note: Option<Uuid>,
     hovered_folder: Option<String>,
-    hovered_note_selector: Option<Uuid>,
-    hovered_folder_selector: Option<String>,
     selected_notes: HashSet<Uuid>,
     selected_folders: HashSet<String>,
     context_menu: Option<TreeContextMenu>,
@@ -468,8 +482,6 @@ impl Notiz {
                 note_creator_folder: String::new(),
                 hovered_note: None,
                 hovered_folder: None,
-                hovered_note_selector: None,
-                hovered_folder_selector: None,
                 selected_notes: HashSet::new(),
                 selected_folders: HashSet::new(),
                 context_menu: None,
@@ -945,8 +957,6 @@ impl Notiz {
                     self.set_tree_drop_target(folder.map(TreeItem::Folder));
                 }
             }
-            Message::HoverNoteSelector(note) => self.hovered_note_selector = note,
-            Message::HoverFolderSelector(folder) => self.hovered_folder_selector = folder,
             Message::HoverFolderNest(folder) => {
                 if self.tree_drag.is_some() {
                     self.tree_nest_target = folder;
@@ -1786,15 +1796,15 @@ impl Notiz {
         if self.sidebar_width < 170.0 {
             return container(
                 column![
-                    self.icon_button("\u{E21D}", "Expand panel", Message::ToggleSidebar),
-                    self.icon_button("\u{E0F5}", "Home", Message::OpenHome),
-                    self.icon_button("\u{E0C9}", "New note · Ctrl+N", Message::CreateNote),
-                    self.icon_button("\u{E151}", "Commands · Ctrl+K", Message::TogglePalette),
-                    self.icon_button("\u{E125}", "Graph", Message::OpenGraph),
+                    self.rail_button("\u{E21D}", "Expand panel", Message::ToggleSidebar),
+                    self.rail_button("\u{E0F5}", "Home", Message::OpenHome),
+                    self.rail_button("\u{E0C9}", "New note · Ctrl+N", Message::CreateNote),
+                    self.rail_button("\u{E151}", "Commands · Ctrl+K", Message::TogglePalette),
+                    self.rail_button("\u{E125}", "Graph", Message::OpenGraph),
                     Space::new().height(Fill),
-                    self.icon_button("\u{E0D7}", "Switch vault", Message::ToggleVaultManager),
+                    self.rail_button("\u{E0D7}", "Switch vault", Message::ToggleVaultManager),
                 ]
-                .spacing(8)
+                .spacing(6)
                 .align_x(iced::Alignment::Center)
                 .padding([12, 6]),
             )
@@ -1864,6 +1874,25 @@ impl Notiz {
         .width(self.sidebar_width)
         .height(Fill)
         .style(|_| theme::panel(SIDEBAR, Color::TRANSPARENT, 0.0))
+        .into()
+    }
+
+    fn rail_button<'a>(
+        &self,
+        icon: &'static str,
+        label: &'a str,
+        action: Message,
+    ) -> Element<'a, Message> {
+        tooltip(
+            button(container(lucide_icon(icon).size(20)).center(Fill))
+                .on_press(action)
+                .width(40)
+                .height(40)
+                .padding(0)
+                .style(theme::ghost_button),
+            text(label).size(11),
+            tooltip::Position::Right,
+        )
         .into()
     }
 
@@ -1955,12 +1984,15 @@ impl Notiz {
         let mut actions = row![
             tooltip(
                 button(
-                    row![
-                        lucide_icon(self.tree_sort.icon()).size(13),
-                        text(self.tree_sort.label()).size(11),
-                    ]
-                    .spacing(5)
-                    .align_y(iced::Alignment::Center)
+                    container(
+                        row![
+                            lucide_icon(self.tree_sort.icon()).size(13),
+                            text(self.tree_sort.label()).size(11),
+                        ]
+                        .spacing(5)
+                        .align_y(iced::Alignment::Center)
+                    )
+                    .center_y(Fill)
                 )
                 .on_press(Message::CycleTreeSort)
                 .height(30)
@@ -1986,12 +2018,15 @@ impl Notiz {
             let count = self.selected_notes.len() + self.selected_folders.len();
             actions = actions.push(tooltip(
                 button(
-                    row![
-                        lucide_icon("\u{E18E}").size(14),
-                        text(count.to_string()).size(11),
-                    ]
-                    .spacing(5)
-                    .align_y(iced::Alignment::Center),
+                    container(
+                        row![
+                            lucide_icon("\u{E18E}").size(14),
+                            text(count.to_string()).size(11),
+                        ]
+                        .spacing(5)
+                        .align_y(iced::Alignment::Center),
+                    )
+                    .center_y(Fill),
                 )
                 .on_press(Message::DeleteSelection)
                 .height(30)
@@ -2010,7 +2045,7 @@ impl Notiz {
         .align_y(iced::Alignment::Center);
 
         let ordered_notes = self.ordered_visible_notes();
-        let ordered_folders = self.ordered_folders();
+        let ordered_folders = self.preview_folder_order();
         let mut list = column![].spacing(2).width(Fill);
         if self.folder_creator_open && self.selected_folder.is_empty() {
             list = list.push(self.tree_creator_input(0, true));
@@ -2040,13 +2075,12 @@ impl Notiz {
                 .to_owned();
             let checked = self.selected_folders.contains(folder);
             let hovered = self.hovered_folder.as_deref() == Some(folder.as_str());
-            let selector_hovered = self.hovered_folder_selector.as_deref() == Some(folder.as_str());
             let dragging = self
                 .tree_drag
                 .as_ref()
                 .is_some_and(|drag| drag.active && drag.item == TreeItem::Folder(folder.clone()));
             let drop_target = self.tree_drop_target == Some(TreeItem::Folder(folder.clone()));
-            let folder_indicator: Element<'_, Message> = if selector_hovered || checked {
+            let folder_indicator: Element<'_, Message> = if hovered || checked {
                 let folder = folder.clone();
                 checkbox(checked)
                     .on_toggle(move |_| Message::ToggleFolderSelection(folder.clone()))
@@ -2059,13 +2093,11 @@ impl Notiz {
                     .into()
             };
             let folder = folder.clone();
-            let folder_selector = mouse_area(
-                container(folder_indicator)
-                    .width(TREE_LEADING_WIDTH)
-                    .align_x(iced::alignment::Horizontal::Center),
-            )
-            .on_enter(Message::HoverFolderSelector(Some(folder.clone())))
-            .on_exit(Message::HoverFolderSelector(None));
+            let folder_selector = container(folder_indicator)
+                .width(TREE_LEADING_WIDTH)
+                .height(24)
+                .center_y(24)
+                .align_x(iced::alignment::Horizontal::Center);
             let folder_body = mouse_area(
                 row![
                     text(label)
@@ -2079,7 +2111,19 @@ impl Notiz {
                 .width(Fill),
             )
             .on_enter(Message::HoverFolderNest(Some(folder.clone())))
-            .on_exit(Message::HoverFolderNest(None));
+            .on_exit(Message::HoverFolderNest(None))
+            .on_press(Message::BeginTreeInteraction(TreeItem::Folder(
+                folder.clone(),
+            )))
+            .on_release(Message::EndTreeInteraction)
+            .on_right_press(Message::OpenTreeContext(TreeContextTarget::Folder(
+                folder.clone(),
+            )))
+            .interaction(if dragging {
+                mouse::Interaction::Grabbing
+            } else {
+                mouse::Interaction::Pointer
+            });
             let folder_chevron = container(
                 lucide_icon(if expanded { "\u{E06D}" } else { "\u{E06F}" })
                     .size(13)
@@ -2134,19 +2178,7 @@ impl Notiz {
             list = list.push(
                 mouse_area(folder_row)
                     .on_enter(Message::HoverFolder(Some(folder.clone())))
-                    .on_exit(Message::HoverFolder(None))
-                    .on_press(Message::BeginTreeInteraction(TreeItem::Folder(
-                        folder.clone(),
-                    )))
-                    .on_release(Message::EndTreeInteraction)
-                    .on_right_press(Message::OpenTreeContext(TreeContextTarget::Folder(
-                        folder.clone(),
-                    )))
-                    .interaction(if dragging {
-                        mouse::Interaction::Grabbing
-                    } else {
-                        mouse::Interaction::Pointer
-                    }),
+                    .on_exit(Message::HoverFolder(None)),
             );
             if self.folder_creator_open && self.selected_folder == *folder {
                 list = list.push(self.tree_creator_input(depth + 1, true));
@@ -2211,47 +2243,68 @@ impl Notiz {
             .is_some_and(|tab| tab == WorkspaceTab::Note(note.id));
         let selected = self.selected_notes.contains(&note.id);
         let hovered = self.hovered_note == Some(note.id);
-        let selector_hovered = self.hovered_note_selector == Some(note.id);
         let dragging = self
             .tree_drag
             .as_ref()
             .is_some_and(|drag| drag.active && drag.item == TreeItem::Note(note.id));
         let drop_target = self.tree_drop_target == Some(TreeItem::Note(note.id));
-        let selector: Element<'_, Message> = if selector_hovered || selected {
+        let selector: Element<'_, Message> = if hovered || selected {
             let id = note.id;
             checkbox(selected)
                 .on_toggle(move |_| Message::ToggleNoteSelection(id))
-                .size(16)
+                .size(18)
                 .into()
         } else {
             lucide_icon("\u{E0CC}")
-                .size(15)
+                .size(22)
                 .color(if active { INDIGO } else { MUTED })
                 .into()
         };
-        let id = note.id;
-        let selector = mouse_area(
-            container(selector)
-                .width(TREE_LEADING_WIDTH)
-                .align_x(iced::alignment::Horizontal::Center),
-        )
-        .on_enter(Message::HoverNoteSelector(Some(id)))
-        .on_exit(Message::HoverNoteSelector(None));
+        let selector = container(selector)
+            .width(TREE_NOTE_ICON_WIDTH)
+            .height(24)
+            .center_y(24)
+            .align_x(iced::alignment::Horizontal::Center);
+        // Title on top, a dim one-line preview of the body underneath — a bigger,
+        // card-like row that mirrors the reference sidebar.
+        let mut summary = column![
+            text(&note.title)
+                .size(14)
+                .color(TEXT)
+                .width(Fill)
+                .wrapping(iced::widget::text::Wrapping::None),
+        ]
+        .spacing(2)
+        .width(Fill);
+        let preview = note.excerpt.trim();
+        if !preview.is_empty() {
+            summary = summary.push(
+                text(shorten(preview, 48))
+                    .size(12)
+                    .color(DIM)
+                    .width(Fill)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            );
+        }
         let card = container(
             row![
                 Space::new().width(indent),
                 selector,
-                text(&note.title)
-                    .size(14)
-                    .color(if active { TEXT } else { MUTED })
-                    .width(Fill)
-                    .wrapping(iced::widget::text::Wrapping::None),
+                mouse_area(summary)
+                    .on_press(Message::BeginTreeInteraction(TreeItem::Note(note.id)))
+                    .on_release(Message::EndTreeInteraction)
+                    .on_right_press(Message::OpenTreeContext(TreeContextTarget::Note(note.id)))
+                    .interaction(if dragging {
+                        mouse::Interaction::Grabbing
+                    } else {
+                        mouse::Interaction::Pointer
+                    }),
             ]
-            .spacing(2)
+            .spacing(6)
             .align_y(iced::Alignment::Center),
         )
         .width(Fill)
-        .padding([5, TREE_ROW_PADDING_X])
+        .padding([8, TREE_ROW_PADDING_X])
         .style(move |_| {
             theme::note_surface(
                 active,
@@ -2261,17 +2314,11 @@ impl Notiz {
                 self.tree_drag_progress,
             )
         });
+        // Outer area only tracks hover, so clicking the checkbox toggles the
+        // selection without also opening or dragging the note.
         mouse_area(card)
             .on_enter(Message::HoverNote(Some(note.id)))
             .on_exit(Message::HoverNote(None))
-            .on_press(Message::BeginTreeInteraction(TreeItem::Note(note.id)))
-            .on_release(Message::EndTreeInteraction)
-            .on_right_press(Message::OpenTreeContext(TreeContextTarget::Note(note.id)))
-            .interaction(if dragging {
-                mouse::Interaction::Grabbing
-            } else {
-                mouse::Interaction::Pointer
-            })
             .into()
     }
 
@@ -2822,13 +2869,24 @@ impl Notiz {
         .style(|_| theme::panel(BACKGROUND, Color::TRANSPARENT, 0.0)).into()
     }
 
-    fn mode_button<'a>(&self, mode: WorkspaceMode, label: &'a str) -> Element<'a, Message> {
+    fn mode_button<'a>(
+        &self,
+        mode: WorkspaceMode,
+        icon: &'static str,
+        hint: &'a str,
+    ) -> Element<'a, Message> {
         let active = self.mode == mode;
-        button(text(label).size(13))
-            .on_press(Message::SetMode(mode))
-            .padding([6, 12])
-            .style(move |_, status| theme::note_button(active, status))
-            .into()
+        tooltip(
+            button(container(lucide_icon(icon).size(15)).center(Fill))
+                .on_press(Message::SetMode(mode))
+                .width(32)
+                .height(28)
+                .padding(0)
+                .style(move |_, status| theme::note_button(active, status)),
+            text(hint).size(11),
+            tooltip::Position::Bottom,
+        )
+        .into()
     }
 
     fn note_workspace(&self) -> Element<'_, Message> {
@@ -2864,9 +2922,9 @@ impl Notiz {
             title,
             container(
                 row![
-                    self.mode_button(WorkspaceMode::Editor, "Edit"),
-                    self.mode_button(WorkspaceMode::Preview, "Read"),
-                    self.mode_button(WorkspaceMode::Split, "Split"),
+                    self.mode_button(WorkspaceMode::Editor, "\u{E1F9}", "Edit · i"),
+                    self.mode_button(WorkspaceMode::Preview, "\u{E05F}", "Read · r"),
+                    self.mode_button(WorkspaceMode::Split, "\u{E3B6}", "Split · s"),
                 ]
                 .spacing(2)
             )
@@ -3038,7 +3096,13 @@ impl Notiz {
                 .line_height(1.65)
                 .padding([20, 24])
                 .highlight_with::<SearchHighlighter>(
-                    self.note_search_query.clone(),
+                    SearchHighlightSettings {
+                        query: self.note_search_query.clone(),
+                        active: self
+                            .note_search_matches
+                            .get(self.note_search_index)
+                            .copied(),
+                    },
                     search_highlight_format,
                 )
                 .style(|_, _| text_editor::Style {
@@ -3227,13 +3291,13 @@ impl Notiz {
                     .size(15)
                     .color(INDIGO),
                 input,
-                button(lucide_icon("\u{E06C}").size(15))
+                button(container(lucide_icon("\u{E06C}").size(15)).center(Fill))
                     .on_press_maybe(can_submit.then_some(submit))
                     .width(30)
                     .height(30)
                     .padding(0)
                     .style(theme::primary_button),
-                button(lucide_icon("\u{E1B2}").size(15))
+                button(container(lucide_icon("\u{E1B2}").size(15)).center(Fill))
                     .on_press(Message::CancelCreators)
                     .width(30)
                     .height(30)
@@ -3483,8 +3547,6 @@ impl Notiz {
         self.selected_folder.clear();
         self.selected_notes.clear();
         self.selected_folders.clear();
-        self.hovered_note_selector = None;
-        self.hovered_folder_selector = None;
         self.search.clear();
         self.tree_hold = None;
         self.tree_drag = None;
@@ -3535,6 +3597,53 @@ impl Notiz {
             TreeSort::Manual => {}
         }
         ordered
+    }
+
+    /// Folder order shown in the tree. While a folder is being dragged over a
+    /// sibling, the dragged folder (and its subtree) is previewed at the drop
+    /// slot so the user sees the reorder happen live, like dragging a tab.
+    fn preview_folder_order(&self) -> Vec<String> {
+        let base = self.ordered_folders();
+        let Some(drag) = self.tree_drag.as_ref().filter(|drag| drag.active) else {
+            return base;
+        };
+        let (TreeItem::Folder(source), Some(TreeItem::Folder(target))) =
+            (&drag.item, self.tree_drop_target.as_ref())
+        else {
+            return base;
+        };
+        if source == target
+            || target.starts_with(&format!("{source}/"))
+            || folder_parent(source) != folder_parent(target)
+        {
+            return base;
+        }
+        // Move `source` and everything nested beneath it next to `target`.
+        let subtree: Vec<String> = base
+            .iter()
+            .filter(|f| *f == source || f.starts_with(&format!("{source}/")))
+            .cloned()
+            .collect();
+        let Some(from) = base.iter().position(|f| f == source) else {
+            return base;
+        };
+        let Some(target_at) = base.iter().position(|f| f == target) else {
+            return base;
+        };
+        let mut rest: Vec<String> = base
+            .iter()
+            .filter(|f| !subtree.contains(f))
+            .cloned()
+            .collect();
+        let insert_at = rest
+            .iter()
+            .position(|f| f == target)
+            .map(|at| if from < target_at { at + 1 } else { at })
+            .unwrap_or(rest.len());
+        for (offset, folder) in subtree.into_iter().enumerate() {
+            rest.insert((insert_at + offset).min(rest.len()), folder);
+        }
+        rest
     }
 
     fn ordered_folders(&self) -> Vec<String> {
@@ -4242,11 +4351,17 @@ fn lucide_icon<'a>(codepoint: &'static str) -> iced::widget::Text<'a> {
 }
 
 fn search_highlight_format(
-    _highlight: &(),
+    active: &bool,
     _theme: &Theme,
 ) -> iced::advanced::text::highlighter::Format<Font> {
     iced::advanced::text::highlighter::Format {
-        color: Some(INDIGO),
+        // The focused match is painted in a bright accent; the rest stay a
+        // calmer indigo so it's obvious which occurrence is currently selected.
+        color: Some(if *active {
+            Color::from_rgb(1.0, 0.72, 0.36)
+        } else {
+            INDIGO
+        }),
         font: None,
     }
 }

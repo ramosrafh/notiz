@@ -371,11 +371,11 @@ fn displayed_position(node: &GraphNode, state: &State) -> Point {
 }
 
 fn node_radius(node: &GraphNode, scale: f32) -> f32 {
-    (6.0 + (node.degree as f32 + 1.0).sqrt() * 1.8).min(22.0) * scale
+    (10.0 + (node.degree as f32 + 1.0).sqrt() * 2.4).min(30.0) * scale
 }
 
 fn spread(bounds: Rectangle, scale: f32) -> f32 {
-    (bounds.width.min(bounds.height) * 0.46 * scale).max(1.0)
+    (bounds.width.min(bounds.height) * 0.60 * scale).max(1.0)
 }
 
 fn node_position(x: f32, y: f32, bounds: Rectangle, offset: Vector, scale: f32) -> Point {
@@ -556,8 +556,8 @@ mod tests {
             panic!("drag must only publish a move")
         };
         assert_eq!(id, graph.nodes[0].id);
-        assert!((x - 100.0 / 552.0).abs() < 0.0001);
-        assert!((y - 50.0 / 552.0).abs() < 0.0001);
+        assert!((x - 100.0 / 720.0).abs() < 0.0001);
+        assert!((y - 50.0 / 720.0).abs() < 0.0001);
         assert!(state.node_drag.is_none());
         assert!(state.last_click.is_none());
     }
@@ -632,7 +632,7 @@ mod tests {
             let node = &graph.nodes[0];
             let base_radius = node_radius(node, State::default().scale());
             if degree == 1000 {
-                assert_eq!(base_radius, 22.0);
+                assert_eq!(base_radius, 30.0);
             }
             for scale in [0.20, 0.5, 1.0, 2.0, 7.0] {
                 let state = State {
