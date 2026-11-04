@@ -193,6 +193,31 @@ pub fn ghost_button(_theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// A pill/circular icon button with a persistent soft background, matching the
+/// calm, roomy look of the reference sidebar's search/add controls.
+pub fn soft_icon_button(_theme: &Theme, status: button::Status) -> button::Style {
+    button::Style {
+        background: Some(Background::Color(
+            if matches!(status, button::Status::Hovered) {
+                SURFACE_ACTIVE
+            } else {
+                SURFACE_HOVER
+            },
+        )),
+        text_color: if matches!(status, button::Status::Hovered) {
+            TEXT
+        } else {
+            MUTED
+        },
+        border: Border {
+            radius: 9.0.into(),
+            ..Border::default()
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
 pub fn primary_button(_theme: &Theme, status: button::Status) -> button::Style {
     button::Style {
         background: Some(Background::Color(

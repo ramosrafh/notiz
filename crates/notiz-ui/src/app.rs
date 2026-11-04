@@ -23,8 +23,8 @@ use crate::theme::{
     TEXT,
 };
 
-const SIDEBAR_DEFAULT_WIDTH: f32 = 260.0;
-const SIDEBAR_MIN_WIDTH: f32 = 210.0;
+const SIDEBAR_DEFAULT_WIDTH: f32 = 288.0;
+const SIDEBAR_MIN_WIDTH: f32 = 232.0;
 const SIDEBAR_MAX_WIDTH: f32 = 540.0;
 const SIDEBAR_COLLAPSED_WIDTH: f32 = 52.0;
 const SIDEBAR_RESIZE_WIDTH: f32 = 5.0;
@@ -34,7 +34,7 @@ const TREE_LEADING_WIDTH: f32 = 20.0;
 const TREE_NOTE_ICON_WIDTH: f32 = 30.0;
 const TREE_ACTION_WIDTH: f32 = 28.0;
 const TREE_ROW_PADDING_X: u16 = 8;
-const INSPECTOR_WIDTH: f32 = 260.0;
+const INSPECTOR_WIDTH: f32 = 288.0;
 const INSPECTOR_COLLAPSED_WIDTH: f32 = 52.0;
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(650);
 const PREVIEW_DELAY: Duration = Duration::from_millis(140);
@@ -1815,11 +1815,16 @@ impl Notiz {
         }
 
         let header = row![
-            text("Notiz").size(20).color(TEXT).width(Fill),
-            self.icon_button("\u{E09A}", "Commands · Ctrl+K", Message::TogglePalette),
-            self.icon_button("\u{E21C}", "Collapse panel", Message::ToggleSidebar),
+            Space::new().width(Fill),
+            self.soft_icon_button("\u{E09A}", "Commands · Ctrl+K", Message::TogglePalette),
+            self.soft_icon_button(
+                "\u{E081}",
+                "New note or folder",
+                Message::OpenTreeContext(TreeContextTarget::Root)
+            ),
+            self.soft_icon_button("\u{E21C}", "Collapse panel", Message::ToggleSidebar),
         ]
-        .spacing(2)
+        .spacing(6)
         .align_y(iced::Alignment::Center);
 
         let vault_name = Path::new(&self.vault_path)
@@ -1884,12 +1889,12 @@ impl Notiz {
         action: Message,
     ) -> Element<'a, Message> {
         tooltip(
-            button(container(lucide_icon(icon).size(20)).center(Fill))
+            button(container(lucide_icon(icon).size(15)).center(Fill))
                 .on_press(action)
                 .width(40)
                 .height(40)
                 .padding(0)
-                .style(theme::ghost_button),
+                .style(theme::soft_icon_button),
             text(label).size(11),
             tooltip::Position::Right,
         )
@@ -1909,6 +1914,27 @@ impl Notiz {
                 .height(30)
                 .padding(0)
                 .style(theme::ghost_button),
+            text(label).size(11),
+            tooltip::Position::Bottom,
+        )
+        .into()
+    }
+
+    /// A roomy, pill-shaped icon button with a persistent soft background — used
+    /// for the primary sidebar controls so they feel calm and clickable.
+    fn soft_icon_button<'a>(
+        &self,
+        icon: &'static str,
+        label: &'a str,
+        action: Message,
+    ) -> Element<'a, Message> {
+        tooltip(
+            button(container(lucide_icon(icon).size(15)).center(Fill))
+                .on_press(action)
+                .width(32)
+                .height(32)
+                .padding(0)
+                .style(theme::soft_icon_button),
             text(label).size(11),
             tooltip::Position::Bottom,
         )
@@ -1981,38 +2007,26 @@ impl Notiz {
             .width(Fill)
             .style(theme::input);
 
-        let mut actions = row![
-            tooltip(
-                button(
-                    container(
-                        row![
-                            lucide_icon(self.tree_sort.icon()).size(13),
-                            text(self.tree_sort.label()).size(11),
-                        ]
-                        .spacing(5)
-                        .align_y(iced::Alignment::Center)
-                    )
-                    .center_y(Fill)
+        let mut actions = row![tooltip(
+            button(
+                container(
+                    row![
+                        lucide_icon(self.tree_sort.icon()).size(13),
+                        text(self.tree_sort.label()).size(11),
+                    ]
+                    .spacing(5)
+                    .align_y(iced::Alignment::Center)
                 )
-                .on_press(Message::CycleTreeSort)
-                .height(30)
-                .padding([0, 9])
-                .style(theme::ghost_button),
-                text("Toggle sort order").size(11),
-                tooltip::Position::Bottom,
-            ),
-            self.icon_button(
-                "\u{E0C9}",
-                "New note · Ctrl+N",
-                Message::CreateNoteIn(String::new())
-            ),
-            self.icon_button(
-                "\u{E0D9}",
-                "New folder",
-                Message::OpenFolderCreator(String::new())
-            ),
-        ]
-        .spacing(3)
+                .center_y(Fill)
+            )
+            .on_press(Message::CycleTreeSort)
+            .height(30)
+            .padding([0, 9])
+            .style(theme::ghost_button),
+            text("Toggle sort order").size(11),
+            tooltip::Position::Bottom,
+        ),]
+        .spacing(6)
         .align_y(iced::Alignment::Center);
         if !self.selected_notes.is_empty() || !self.selected_folders.is_empty() {
             let count = self.selected_notes.len() + self.selected_folders.len();
@@ -2058,7 +2072,8 @@ impl Notiz {
             .copied()
             .filter(|note| note_folder(&note.relative_path).is_empty())
         {
-            list = list.push(self.note_card(note, TREE_CHEVRON_WIDTH));
+            // Root notes sit flush left; only notes inside a folder are indented.
+            list = list.push(self.note_card(note, 0.0));
         }
 
         for folder in &ordered_folders {
@@ -2134,17 +2149,16 @@ impl Notiz {
             .center_y(26)
             .align_x(iced::alignment::Horizontal::Center);
             let add_note: Element<'_, Message> = container(if hovered {
-                tooltip(
-                    button(container(lucide_icon("\u{E0C9}").size(14)).center(Fill))
-                        .on_press(Message::CreateNoteIn(folder.clone()))
-                        .width(TREE_ACTION_WIDTH)
-                        .height(26)
-                        .padding(0)
-                        .style(theme::ghost_button),
-                    text("New note here").size(11),
-                    tooltip::Position::Left,
-                )
-                .into()
+                let folder_for_menu = folder.clone();
+                button(container(lucide_icon("\u{E081}").size(15)).center(Fill))
+                    .on_press(Message::OpenTreeContext(TreeContextTarget::Folder(
+                        folder_for_menu,
+                    )))
+                    .width(TREE_ACTION_WIDTH)
+                    .height(26)
+                    .padding(0)
+                    .style(theme::ghost_button)
+                    .into()
             } else {
                 let empty: Element<'_, Message> =
                     Space::new().width(TREE_ACTION_WIDTH).height(26).into();
@@ -2192,7 +2206,9 @@ impl Notiz {
                     .copied()
                     .filter(|note| note_folder(&note.relative_path) == *folder)
                 {
-                    let note_indent = (depth + 1) as f32 * TREE_INDENT + TREE_CHEVRON_WIDTH;
+                    // Indent one level past the folder so the note icon sits just
+                    // under the folder icon — clean and without wasting width.
+                    let note_indent = (depth + 1) as f32 * TREE_INDENT;
                     list = list.push(self.note_card(note, note_indent));
                 }
             }
@@ -3212,42 +3228,53 @@ impl Notiz {
             TreeContextTarget::Folder(folder) => folder.clone(),
             TreeContextTarget::Note(_) => "Note".to_owned(),
         };
+        let menu_row = |icon: &'static str, label: &'static str, message: Message| {
+            button(
+                row![
+                    lucide_icon(icon).size(15).color(MUTED),
+                    text(label).size(13).color(TEXT),
+                ]
+                .spacing(10)
+                .align_y(iced::Alignment::Center),
+            )
+            .on_press(message)
+            .width(Fill)
+            .padding([8, 10])
+            .style(theme::ghost_button)
+        };
         let delete: Element<'_, Message> = match target {
-            TreeContextTarget::Folder(folder) => button(text("Delete folder").size(12).color(TEXT))
-                .on_press(Message::DeleteTreeItem(TreeItem::Folder(folder.clone())))
-                .width(Fill)
-                .padding([8, 10])
-                .style(theme::danger_button)
-                .into(),
-            TreeContextTarget::Note(id) => button(text("Delete note").size(12).color(TEXT))
-                .on_press(Message::DeleteTreeItem(TreeItem::Note(*id)))
-                .width(Fill)
-                .padding([8, 10])
-                .style(theme::danger_button)
-                .into(),
+            TreeContextTarget::Folder(folder) => menu_row(
+                "\u{E18E}",
+                "Delete folder",
+                Message::DeleteTreeItem(TreeItem::Folder(folder.clone())),
+            )
+            .style(theme::danger_button)
+            .into(),
+            TreeContextTarget::Note(id) => menu_row(
+                "\u{E18E}",
+                "Delete note",
+                Message::DeleteTreeItem(TreeItem::Note(*id)),
+            )
+            .style(theme::danger_button)
+            .into(),
             TreeContextTarget::Root => Space::new().height(0).into(),
         };
         container(
             column![
-                text("Create or manage").size(14).color(TEXT),
-                text(title).size(10).color(MUTED),
-                button(text("New note").size(12).color(TEXT))
-                    .on_press(Message::CreateNoteIn(folder.clone()))
-                    .width(Fill)
-                    .padding([8, 10])
-                    .style(theme::ghost_button),
-                button(text("New folder").size(12).color(TEXT))
-                    .on_press(Message::OpenFolderCreator(folder))
-                    .width(Fill)
-                    .padding([8, 10])
-                    .style(theme::ghost_button),
+                text(title).size(10).color(DIM),
+                menu_row(
+                    "\u{E0C9}",
+                    "New note",
+                    Message::CreateNoteIn(folder.clone())
+                ),
+                menu_row("\u{E0D9}", "New folder", Message::OpenFolderCreator(folder)),
                 delete,
             ]
-            .spacing(6)
-            .padding(10),
+            .spacing(3)
+            .padding(8),
         )
-        .width(190)
-        .style(|_| theme::panel(SIDEBAR, BORDER, 9.0))
+        .width(200)
+        .style(|_| theme::panel(SURFACE, BORDER, 10.0))
         .into()
     }
 
