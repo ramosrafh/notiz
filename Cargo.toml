@@ -25,6 +25,7 @@ iced = { version = "0.14.0", default-features = false, features = [
   "highlighter",
   "linux-theme-detection",
   "markdown",
+  "svg",
   "thread-pool",
   "tokio",
   "wayland",
@@ -32,10 +33,23 @@ iced = { version = "0.14.0", default-features = false, features = [
   "wgpu",
 ] }
 iced_lucide = "0.1.0"
+keyring = { version = "3", default-features = false, features = [
+  "sync-secret-service",
+  "crypto-rust",
+  "windows-native",
+  "apple-native",
+] }
 iced_selection = { version = "0.5.0", features = ["markdown"] }
 pulldown-cmark = "0.12.2"
+reqwest = { version = "0.13", default-features = false, features = [
+  "rustls",
+  "json",
+  "stream",
+  "http2",
+] }
 rusqlite = { version = "0.40.1", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 uuid = { version = "1", features = ["serde", "v4"] }

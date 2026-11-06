@@ -1,8 +1,8 @@
 use std::{collections::HashSet, path::Path, time::Duration};
 
 use iced::widget::{
-    Space, button, checkbox, column, container, markdown, mouse_area, opaque, pin, row, scrollable,
-    stack, text, text_editor, text_input, tooltip,
+    Space, button, checkbox, column, combo_box, container, markdown, mouse_area, opaque, pick_list,
+    pin, row, scrollable, stack, text, text_editor, text_input, toggler, tooltip,
 };
 use iced::{
     Background, Border, Color, Element, Fill, Font, Padding, Subscription, Task, Theme, mouse,
@@ -12,9 +12,15 @@ use notiz_core::{Backlink, KnowledgeGraph, Note, NoteSummary, renderable_markdow
 use notiz_services::{
     AppServices, AppSnapshot, DeleteResult, FolderMutationResult, MutationResult, NoteContext,
     NoteTemplate,
+    agents::{
+        Agent, AgentConfig, AgentMemoryStore, AgentStore, ChatMessage, ChatRole, Credential,
+        Provider,
+    },
+    plugins::{self, ConnectedAccount},
 };
 use uuid::Uuid;
 
+use crate::agent_face;
 use crate::graph;
 use crate::searchable_markdown;
 use crate::selectable_preview;
@@ -28,6 +34,12 @@ const SIDEBAR_MIN_WIDTH: f32 = 232.0;
 const SIDEBAR_MAX_WIDTH: f32 = 540.0;
 const SIDEBAR_COLLAPSED_WIDTH: f32 = 52.0;
 const SIDEBAR_RESIZE_WIDTH: f32 = 5.0;
+/// Animation frame interval. ~8ms (≈120Hz) keeps motion smooth on high-refresh
+/// displays while staying cheap; the per-frame step is rescaled by
+/// [`ANIM_FRAME_SCALE`] so easing feels identical regardless of this rate.
+const ANIM_TICK_MS: u64 = 8;
+/// How many 60fps-frames one animation tick represents (8ms ÷ 16.667ms).
+const ANIM_FRAME_SCALE: f32 = ANIM_TICK_MS as f32 / (1000.0 / 60.0);
 const TREE_INDENT: f32 = 16.0;
 const TREE_CHEVRON_WIDTH: f32 = 16.0;
 const TREE_LEADING_WIDTH: f32 = 20.0;
@@ -35,6 +47,9 @@ const TREE_NOTE_ICON_WIDTH: f32 = 30.0;
 const TREE_ACTION_WIDTH: f32 = 28.0;
 const TREE_ROW_PADDING_X: u16 = 8;
 const INSPECTOR_WIDTH: f32 = 288.0;
+/// Fixed size for the Settings sheet so switching tabs doesn't resize it.
+const SETTINGS_WIDTH: f32 = 560.0;
+const SETTINGS_HEIGHT: f32 = 600.0;
 const INSPECTOR_COLLAPSED_WIDTH: f32 = 52.0;
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(650);
 const PREVIEW_DELAY: Duration = Duration::from_millis(140);
@@ -257,6 +272,13 @@ struct TreeContextMenu {
     y: f32,
 }
 
+/// A destructive action that must be confirmed in a clean dialog first.
+#[derive(Debug, Clone)]
+enum ConfirmAction {
+    DeleteAgent { id: Uuid, name: String },
+    ClearChat { name: String },
+}
+
 #[derive(Debug, Clone)]
 struct TreeDrag {
     item: TreeItem,
@@ -367,6 +389,122 @@ enum Message {
     AnimationTick,
     ExternalTick,
     RevisionChecked(Result<u64, String>),
+    // --- Agents / chat ---
+    SetAppView(AppView),
+    SelectChatAgent(Uuid),
+    /// Expand/collapse a team folder in the agents rail.
+    ToggleTeamFolder(Uuid),
+    /// Enable/disable a scheduled routine (by id).
+    ToggleRoutine(Uuid),
+    /// Delete a scheduled routine (by id).
+    RemoveRoutine(Uuid),
+    /// Right-click a routine row: open its action menu at the cursor.
+    OpenRoutineMenu(Uuid),
+    /// Load a routine's prompt into the chat composer so the user can refine it
+    /// and ask the agent to update it.
+    EditRoutine(Uuid),
+    /// A routine's timer elapsed: run its saved prompt against its agent.
+    RunRoutine(Uuid),
+    ChatInputChanged(String),
+    SendChat,
+    ChatReplied(Uuid, Result<notiz_services::agents::Completion, String>),
+    /// A delegated teammate finished; fold its answer back to the lead agent.
+    TeammateReplied(Result<notiz_services::agents::Completion, String>),
+    /// A tool a delegated teammate asked for finished; continue its loop.
+    TeammateToolFinished(Result<String, String>),
+    /// Expand/collapse a handoff chip in the chat at the given log index.
+    ToggleHandoff(usize),
+    /// A tool's result came back; feed it to the model for a follow-up reply.
+    ToolFinished(Uuid, Result<String, String>),
+    /// Approve the pending write tool and execute it.
+    ApproveTool,
+    /// Reject the pending write tool; tell the model it was declined.
+    RejectTool,
+    ClearChat,
+    /// Right-click an agent card: open its action menu at the cursor.
+    OpenAgentMenu(Uuid),
+    /// Select the agent and open its config sidebar (from the right-click menu).
+    OpenAgentEditor(Uuid),
+    /// Ask for confirmation before a destructive action (delete agent / clear chat).
+    RequestConfirm(ConfirmAction),
+    /// User confirmed the pending destructive action; carry it out.
+    ConfirmYes,
+    /// User dismissed the confirmation dialog.
+    ConfirmNo,
+    AgentEditorField(AgentField),
+    AgentRoleAction(text_editor::Action),
+    AgentEditorSelectProvider(ProviderOption),
+    AgentEditorToggleMemory(bool),
+    AgentEditorToggleDelegate(bool),
+    AgentEditorIcon(String),
+    AgentEditorColor(String),
+    /// Assign the editor's agent to a team (or ungroup when `None`).
+    AgentEditorTeam(Option<Uuid>),
+    /// Assign the new-agent draft to a team.
+    NewAgentTeam(Option<Uuid>),
+    /// Teams management (Settings → Teams).
+    TeamNameInput(String),
+    CreateTeam,
+    RenameTeam(Uuid, String),
+    SetTeamLead(Uuid, Option<Uuid>),
+    MoveTeam(Uuid, bool),
+    DeleteTeam(Uuid),
+    AgentEditorFetchModels,
+    AgentEditorModelsFetched(Result<Vec<String>, String>),
+    SaveAgentEditor,
+    DeleteAgent(Uuid),
+    ToggleAgentConfig,
+    OpenNewAgent,
+    CancelNewAgent,
+    NewAgentName(String),
+    NewAgentIcon(String),
+    NewAgentColor(String),
+    CreateAgent,
+    // --- Sources / settings ---
+    OpenSettings,
+    CloseSettings,
+    NewSource,
+    EditSource(Uuid),
+    DeleteSource(Uuid),
+    SourceField(SourceField),
+    SourceToggleEnv(bool),
+    SaveSource,
+    CancelSource,
+    SettingsTab(SettingsTab),
+    // --- Plugins ---
+    TogglePlugin(String, bool),
+    PluginClientId(String, String),
+    PluginClientSecret(String, String),
+    ConnectPlugin(String),
+    /// Result of the OAuth loopback flow: (plugin id, Ok(account) | Err).
+    PluginConnected(String, Result<ConnectedAccount, String>),
+    DisconnectPlugin(String, Uuid),
+    ToggleAgentPlugin(String, bool),
+}
+
+/// Identifies which draft field changed in the agent editor sheet.
+#[derive(Debug, Clone)]
+enum AgentField {
+    Name(String),
+    Model(String),
+    Memory(String),
+}
+
+/// Identifies which draft field changed in the source (provider) editor.
+#[derive(Debug, Clone)]
+enum SourceField {
+    Name(String),
+    BaseUrl(String),
+    KeyVar(String),
+    InlineKey(String),
+}
+
+/// Which tab is shown in the Settings sheet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Sources,
+    Plugins,
+    Teams,
 }
 
 struct Notiz {
@@ -388,6 +526,12 @@ struct Notiz {
     selected_notes: HashSet<Uuid>,
     selected_folders: HashSet<String>,
     context_menu: Option<TreeContextMenu>,
+    /// Open routine action menu (routine id + cursor anchor), shown on right-click.
+    routine_menu: Option<(Uuid, f32, f32)>,
+    /// Open agent action menu (agent id + cursor anchor), shown on right-click.
+    agent_menu: Option<(Uuid, f32, f32)>,
+    /// A pending destructive action awaiting a clean confirmation dialog.
+    confirm: Option<ConfirmAction>,
     tree_hold: Option<TreeHold>,
     tree_drag: Option<TreeDrag>,
     tree_drop_target: Option<TreeItem>,
@@ -455,6 +599,317 @@ struct Notiz {
     vault_revision: u64,
     deferred_action: Option<Box<Message>>,
     external_checking: bool,
+    // --- Agents / chat ---
+    app_view: AppView,
+    agent_store: AgentStore,
+    agent_memory: AgentMemoryStore,
+    agent_config: AgentConfig,
+    chat_agent: Option<Uuid>,
+    chat_messages: Vec<ChatMessage>,
+    chat_input: String,
+    chat_sending: bool,
+    /// Short label shown in the thinking bubble while a tool runs (e.g.
+    /// "Consulting Gmail…"); `None` means an ordinary completion is in flight.
+    chat_activity: Option<String>,
+    /// A write tool the model wants to run, waiting for the user's approval.
+    pending_tool: Option<PendingTool>,
+    /// Guards against runaway tool loops within a single user turn.
+    tool_depth: u32,
+    /// An in-flight delegation: the lead agent, the teammate it handed off to,
+    /// and how deep the teammate's own tool loop has gone (so a delegated agent
+    /// can run its own tools before its answer is folded back to the lead).
+    delegation: Option<Delegation>,
+    /// Chat log indices of handoff chips the user expanded to see the full
+    /// request and the teammate's reply.
+    expanded_handoffs: HashSet<usize>,
+    /// Animation phase for the "thinking" indicator while a reply is in flight.
+    chat_anim: u32,
+    agent_editor: Option<AgentEditor>,
+    agent_config_open: bool,
+    /// Animated width of the right agent-config panel (0 when closed), so it
+    /// slides in/out like the left sidebar instead of snapping.
+    agent_config_width: f32,
+    /// Team folders collapsed in the agents rail (by team id).
+    collapsed_teams: HashSet<Uuid>,
+    new_agent: Option<NewAgentDraft>,
+    settings_open: bool,
+    settings_tab: SettingsTab,
+    source_editor: Option<SourceEditor>,
+    /// Plugin id whose OAuth sign-in is currently in flight (browser open).
+    connecting_plugin: Option<String>,
+    /// Draft name for creating a team in Settings → Teams.
+    team_name_input: String,
+    /// Multiline editor backing the agent's "function / role" field.
+    agent_role: text_editor::Content,
+    /// Searchable model list for the agent editor's model picker.
+    model_options: combo_box::State<String>,
+}
+
+/// Quick-create draft: a new agent only picks an icon, a name and a color.
+/// A write tool the model asked to run, held until the user approves. Carries
+/// everything needed to actually execute it on approval.
+#[derive(Debug, Clone)]
+struct PendingTool {
+    agent_id: Uuid,
+    plugin_id: String,
+    account_id: Uuid,
+    account_label: String,
+    call: notiz_services::agents::ToolCall,
+}
+
+/// An in-flight handoff from a lead agent to one of its teammates. The teammate
+/// runs its own completion/tool loop against `history`; when it finally
+/// produces prose (not a tool call), that answer is folded back to the lead.
+#[derive(Debug, Clone)]
+struct Delegation {
+    lead: Uuid,
+    teammate: Uuid,
+    /// The teammate's working transcript for this handoff (request, its tool
+    /// calls and their results), kept here so the loop works even when the
+    /// teammate has memory disabled.
+    history: Vec<ChatMessage>,
+    /// Depth guard for the teammate's own tool calls during this handoff.
+    tool_depth: u32,
+}
+
+/// Its model/provider are configured afterwards from the right config panel.
+#[derive(Debug, Clone)]
+struct NewAgentDraft {
+    name: String,
+    icon: String,
+    color: String,
+    /// Team to add the new agent to, or `None` for ungrouped.
+    team_id: Option<Uuid>,
+}
+
+impl Default for NewAgentDraft {
+    fn default() -> Self {
+        Self {
+            name: "New agent".to_owned(),
+            // A fresh face each time so new agents look distinct by default.
+            icon: fastrand_face().to_string(),
+            // White by default, per request; the user can recolor.
+            color: "#ffffff".to_owned(),
+            team_id: None,
+        }
+    }
+}
+
+/// Picks a pseudo-random face seed from the process clock, so each new agent
+/// gets a different default mascot without pulling in an rng crate.
+fn fastrand_face() -> u8 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    (nanos % agent_face::FACE_STYLES as u32) as u8
+}
+
+/// Accent colors offered for agents.
+const AGENT_COLORS: &[&str] = &[
+    "#ffffff", "#6366f1", "#10b981", "#f59e0b", "#f43f5e", "#0ea5e9", "#8b5cf6", "#ec4899",
+    "#14b8a6",
+];
+
+/// Parses a `#RRGGBB` string into a color, falling back to indigo.
+fn agent_color(hex: &str) -> Color {
+    let hex = hex.trim().trim_start_matches('#');
+    if hex.len() == 6
+        && let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&hex[0..2], 16),
+            u8::from_str_radix(&hex[2..4], 16),
+            u8::from_str_radix(&hex[4..6], 16),
+        )
+    {
+        return Color::from_rgb8(r, g, b);
+    }
+    INDIGO
+}
+
+/// Readable ink (black or white) to lay on top of an accent fill, so icons and
+/// badges stay visible whatever color the user picked (e.g. a white accent).
+fn on_accent(accent: Color) -> Color {
+    let luma = 0.299 * accent.r + 0.587 * accent.g + 0.114 * accent.b;
+    if luma > 0.6 {
+        Color::from_rgb(0.10, 0.10, 0.14)
+    } else {
+        Color::WHITE
+    }
+}
+
+/// Flattens a chat message into a clean one-line preview for the rail cards:
+/// drops markdown emphasis/heading/list markers and collapses whitespace so the
+/// card shows readable prose instead of raw `**bold**`, `#`, backticks, etc.
+fn plain_preview(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    for raw in content.lines() {
+        // Drop leading markdown markers: heading #, blockquote >, list bullets.
+        let line = raw
+            .trim()
+            .trim_start_matches(['#', '>', '-', '*', '+', ' ']);
+        for ch in line.chars() {
+            // Strip inline emphasis/code markers; keep everything else.
+            if !matches!(ch, '*' | '_' | '`' | '~') {
+                out.push(ch);
+            }
+        }
+        out.push(' ');
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Internal bookkeeping messages (raw tool-call JSON, tool results, decline
+/// notes) that drive the agent loop but should not clutter the visible chat.
+fn is_internal_message(message: &ChatMessage) -> bool {
+    match message.role {
+        ChatRole::User => {
+            let trimmed = message.content.trim_start();
+            trimmed.starts_with("[tool result]")
+                || trimmed.starts_with("[tool error]")
+                || trimmed.starts_with("[tool declined")
+                || trimmed.starts_with("[teammate reply]")
+                || trimmed.starts_with("[handoff")
+                // A routine's prompt is injected as a User turn so the model
+                // acts on it, but it isn't something the user typed — hide it so
+                // the chat shows only the agent's scheduled reply.
+                || trimmed.starts_with("[routine:")
+        }
+        ChatRole::Assistant => notiz_services::agents::parse_tool_call(&message.content).is_some(),
+        ChatRole::System => true,
+    }
+}
+
+/// If a message is a handoff marker (`[handoff to Name] instruction`), returns
+/// `(name, instruction)`. These render as centered chips, not bubbles.
+fn handoff_instruction(message: &ChatMessage) -> Option<(String, String)> {
+    if message.role != ChatRole::User {
+        return None;
+    }
+    let rest = message.content.trim_start().strip_prefix("[handoff to ")?;
+    let (name, instruction) = rest.split_once(']')?;
+    Some((name.trim().to_owned(), instruction.trim().to_owned()))
+}
+
+/// If a message is an inbound delegation in the teammate's own chat
+/// (`(from Name) instruction`), returns `(name, instruction)`. Rendered as a
+/// small "called by" chip so the teammate's chat shows who called it.
+fn called_by(message: &ChatMessage) -> Option<(String, String)> {
+    if message.role != ChatRole::User {
+        return None;
+    }
+    let rest = message.content.trim_start().strip_prefix("(from ")?;
+    let (name, instruction) = rest.split_once(')')?;
+    Some((name.trim().to_owned(), instruction.trim().to_owned()))
+}
+
+/// The two top-level areas Notiz switches between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppView {
+    Notes,
+    Agents,
+}
+
+/// Draft state for the "new/edit agent" sheet. The connection itself lives in a
+/// shared [`Provider`] ("source") managed in Settings; the agent only picks one.
+#[derive(Debug, Clone, Default)]
+struct AgentEditor {
+    id: Option<Uuid>,
+    name: String,
+    /// The shared source this agent talks to.
+    provider_id: Option<Uuid>,
+    model: String,
+    /// What the agent does (persona/function). Becomes the system prompt.
+    role: String,
+    /// Long-term memory markdown, editable from the config panel.
+    memory: String,
+    memory_enabled: bool,
+    /// Face style seed "0".."7".
+    icon: String,
+    /// Accent color "#RRGGBB".
+    color: String,
+    /// Plugin ids this agent may use.
+    enabled_plugins: Vec<String>,
+    /// Team this agent belongs to, if any.
+    team_id: Option<Uuid>,
+    /// Whether this agent may delegate to teammates (orchestrate others).
+    can_delegate: bool,
+    models: Vec<String>,
+    loading_models: bool,
+    error: Option<String>,
+    /// Whether the draft has unsaved changes. Starts clean when opened so the
+    /// Save button stays disabled until the user actually edits something.
+    dirty: bool,
+}
+
+/// Draft for creating/editing a shared source (provider) in Settings.
+#[derive(Debug, Clone, Default)]
+struct SourceEditor {
+    id: Option<Uuid>,
+    name: String,
+    base_url: String,
+    key_var: String,
+    inline_key: String,
+    use_env: bool,
+}
+
+impl SourceEditor {
+    fn credential(&self) -> Credential {
+        if self.use_env {
+            Credential::Env {
+                var: if self.key_var.trim().is_empty() {
+                    "OPENAI_API_KEY".to_owned()
+                } else {
+                    self.key_var.trim().to_owned()
+                },
+            }
+        } else if self.inline_key.trim().is_empty() {
+            Credential::None
+        } else {
+            Credential::Inline {
+                key: self.inline_key.trim().to_owned(),
+            }
+        }
+    }
+}
+
+/// A `pick_list` option that shows a provider's name but carries its id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProviderOption {
+    id: Uuid,
+    name: String,
+}
+
+impl std::fmt::Display for ProviderOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+/// An agent choice for pick_lists (team lead, team assignment).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgentOption {
+    id: Uuid,
+    name: String,
+}
+
+impl std::fmt::Display for AgentOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+/// A team choice for pick_lists, including the "No team" option (`id: None`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TeamOption {
+    id: Option<Uuid>,
+    name: String,
+}
+
+impl std::fmt::Display for TeamOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
 }
 
 impl Notiz {
@@ -465,6 +920,17 @@ impl Notiz {
             |services| services.initialize(),
             Message::Initialized,
         );
+        let agent_store =
+            AgentStore::open_default().unwrap_or_else(|_| AgentStore::at("agents.json"));
+        let agent_config = agent_store.load().unwrap_or_default();
+        let agent_memory = AgentMemoryStore::for_vault(services.vault_path());
+        let chat_agent = agent_config
+            .selected_agent
+            .or_else(|| agent_config.agents.first().map(|agent| agent.id));
+        // Restore the selected agent's recent conversation from the hidden vault.
+        let chat_messages = chat_agent
+            .map(|id| agent_memory.load_history(id))
+            .unwrap_or_default();
         (
             Self {
                 services,
@@ -485,6 +951,9 @@ impl Notiz {
                 selected_notes: HashSet::new(),
                 selected_folders: HashSet::new(),
                 context_menu: None,
+                routine_menu: None,
+                agent_menu: None,
+                confirm: None,
                 tree_hold: None,
                 tree_drag: None,
                 tree_drop_target: None,
@@ -552,6 +1021,32 @@ impl Notiz {
                 vault_revision: 0,
                 deferred_action: None,
                 external_checking: false,
+                app_view: AppView::Agents,
+                agent_store,
+                agent_memory,
+                agent_config,
+                chat_agent,
+                chat_messages,
+                chat_input: String::new(),
+                chat_sending: false,
+                chat_activity: None,
+                pending_tool: None,
+                tool_depth: 0,
+                delegation: None,
+                expanded_handoffs: HashSet::new(),
+                chat_anim: 0,
+                agent_editor: None,
+                agent_config_open: false,
+                agent_config_width: 0.0,
+                collapsed_teams: HashSet::new(),
+                new_agent: None,
+                settings_open: false,
+                settings_tab: SettingsTab::Sources,
+                source_editor: None,
+                connecting_plugin: None,
+                team_name_input: String::new(),
+                agent_role: text_editor::Content::new(),
+                model_options: combo_box::State::new(Vec::new()),
             },
             initialize,
         )
@@ -1453,6 +1948,8 @@ impl Notiz {
             }
             Message::CloseOverlay => {
                 self.context_menu = None;
+                self.routine_menu = None;
+                self.agent_menu = None;
                 self.folder_creator_open = false;
                 self.folder_name.clear();
                 self.note_creator_open = false;
@@ -1615,21 +2112,57 @@ impl Notiz {
                 }
             }
             Message::AnimationTick => {
+                if self.chat_sending {
+                    self.chat_anim = self.chat_anim.wrapping_add(1);
+                }
                 animate_ratio(
                     &mut self.tree_drag_progress,
                     if self.tree_drag.is_some() { 1.0 } else { 0.0 },
-                    0.30,
+                    0.30 * ANIM_FRAME_SCALE,
                 );
                 if self.preview_building && self.preview_job_revision != self.revision {
                     self.preview_building = false;
                 }
-                animate_value(&mut self.sidebar_width, self.sidebar_target, 0.30);
-                animate_value(&mut self.inspector_width, self.inspector_target, 0.28);
+                // While the user is dragging the edge, track the pointer exactly;
+                // otherwise ease toward the target. Speeds are scaled per frame so
+                // the motion feels the same but runs smoother at 120Hz.
+                if self.sidebar_resizing {
+                    self.sidebar_width = self.sidebar_target;
+                } else {
+                    animate_value_dt(
+                        &mut self.sidebar_width,
+                        self.sidebar_target,
+                        0.30,
+                        ANIM_FRAME_SCALE,
+                    );
+                }
+                animate_value_dt(
+                    &mut self.inspector_width,
+                    self.inspector_target,
+                    0.28,
+                    ANIM_FRAME_SCALE,
+                );
+                let agent_config_target = if self.agent_config_open && self.agent_editor.is_some() {
+                    INSPECTOR_WIDTH
+                } else {
+                    0.0
+                };
+                animate_value_dt(
+                    &mut self.agent_config_width,
+                    agent_config_target,
+                    0.28,
+                    ANIM_FRAME_SCALE,
+                );
+                // Once the config panel has fully slid away, release its editor.
+                if !self.agent_config_open && self.agent_config_width <= 1.0 {
+                    self.agent_config_width = 0.0;
+                    self.agent_editor = None;
+                }
                 let before = self.preview_scroll_ratio;
                 animate_ratio(
                     &mut self.preview_scroll_ratio,
                     self.preview_scroll_target,
-                    0.24,
+                    0.24 * ANIM_FRAME_SCALE,
                 );
                 if (before - self.preview_scroll_ratio).abs() > f32::EPSILON
                     && self.mode != WorkspaceMode::Editor
@@ -1642,7 +2175,7 @@ impl Notiz {
                     if distance.abs() < 0.004 {
                         animation.progress = animation.target;
                     } else {
-                        animation.progress += distance * 0.38;
+                        animation.progress += distance * 0.38 * ANIM_FRAME_SCALE;
                     }
                     if animation.target >= 0.999 && animation.progress >= 0.985 {
                         let first = self
@@ -1679,15 +2212,19 @@ impl Notiz {
                 }
             }
             Message::ExternalTick => {
+                let routines = self.due_routines();
                 if self.busy || self.dirty || self.saving || self.external_checking {
-                    return Task::none();
+                    return routines;
                 }
                 self.external_checking = true;
-                return service_task(
-                    self.services.clone(),
-                    |services| services.vault_revision(),
-                    Message::RevisionChecked,
-                );
+                return Task::batch([
+                    routines,
+                    service_task(
+                        self.services.clone(),
+                        |services| services.vault_revision(),
+                        Message::RevisionChecked,
+                    ),
+                ]);
             }
             Message::RevisionChecked(result) => {
                 self.external_checking = false;
@@ -1705,8 +2242,1420 @@ impl Notiz {
                     Err(error) => self.status = error,
                 }
             }
+            Message::SetAppView(view) => {
+                self.app_view = view;
+                if view == AppView::Agents && self.chat_agent.is_none() {
+                    self.chat_agent = self.agent_config.agents.first().map(|agent| agent.id);
+                }
+            }
+            Message::SelectChatAgent(id) => {
+                let switched = self.chat_agent != Some(id);
+                if switched {
+                    self.chat_messages = self.agent_memory.load_history(id);
+                }
+                self.chat_agent = Some(id);
+                self.agent_config.selected_agent = Some(id);
+                if self.agent_config_open {
+                    let task = self.open_agent_editor(Some(id));
+                    self.persist_agents();
+                    // Opening an agent lands on its latest message.
+                    return Task::batch([task, scroll_chat_to_bottom()]);
+                }
+                self.persist_agents();
+                if switched {
+                    return scroll_chat_to_bottom();
+                }
+            }
+            Message::ToggleTeamFolder(team_id) => {
+                if !self.collapsed_teams.insert(team_id) {
+                    self.collapsed_teams.remove(&team_id);
+                }
+            }
+            Message::ToggleRoutine(id) => {
+                if let Some(routine) = self.agent_config.routines.iter_mut().find(|r| r.id == id) {
+                    routine.enabled = !routine.enabled;
+                    if routine.enabled {
+                        // Re-arm from now so a long-disabled routine doesn't
+                        // immediately fire for every missed slot.
+                        routine.advance_past(chrono::Utc::now().timestamp());
+                    }
+                    self.persist_agents();
+                }
+            }
+            Message::RemoveRoutine(id) => {
+                self.routine_menu = None;
+                self.agent_config.routines.retain(|r| r.id != id);
+                self.persist_agents();
+            }
+            Message::OpenRoutineMenu(id) => {
+                self.routine_menu = Some((id, self.cursor_x, self.cursor_y));
+            }
+            Message::EditRoutine(id) => {
+                self.routine_menu = None;
+                if let Some(routine) = self.agent_config.routines.iter().find(|r| r.id == id) {
+                    // Drop the routine's current prompt into the composer so the
+                    // user can tweak it and ask the agent to update the routine.
+                    self.chat_input = format!(
+                        "Update the routine \"{}\" ({}). New instructions:\n{}",
+                        routine.title,
+                        humanize_cadence(routine.every_minutes),
+                        routine.prompt
+                    );
+                    return iced::widget::operation::focus(chat_input_id());
+                }
+            }
+            Message::RunRoutine(id) => {
+                return self.run_routine(id);
+            }
+            Message::ChatInputChanged(value) => self.chat_input = value,
+            Message::SendChat => {
+                let prompt = self.chat_input.trim().to_owned();
+                if prompt.is_empty() || self.chat_sending {
+                    return Task::none();
+                }
+                let Some(agent_id) = self.chat_agent else {
+                    self.status = "Create an agent first".into();
+                    return Task::none();
+                };
+                if self.agent_config.agent(agent_id).is_none() {
+                    self.status = "Create an agent first".into();
+                    return Task::none();
+                }
+                self.chat_input.clear();
+                self.chat_messages
+                    .push(ChatMessage::now(ChatRole::User, prompt));
+                self.tool_depth = 0;
+                self.persist_history(agent_id);
+                return Task::batch([scroll_chat_to_bottom(), self.fire_completion(agent_id)]);
+            }
+            Message::ChatReplied(responder, result) => {
+                self.chat_sending = false;
+                self.chat_activity = None;
+                match result {
+                    Ok(completion) => {
+                        let reply = completion.content;
+                        let usage = completion.usage;
+                        // A tool call? Route reads to auto-run, writes to approval.
+                        if let Some(task) = self.handle_tool_reply(responder, &reply) {
+                            return task;
+                        }
+                        // If this agent may delegate and its whole reply is a
+                        // `@teammate …` handoff, run that teammate and fold its
+                        // answer back to this (lead) agent — do NOT also show the
+                        // raw `@teammate …` line as a chat bubble (that is what
+                        // caused the duplicate); the handoff chip stands in for it.
+                        let team = self.teammates_for(responder);
+                        if let Some((name, instruction)) =
+                            notiz_services::agents::parse_delegation(&reply, &team)
+                            && let Some(target) = self
+                                .agent_config
+                                .agents
+                                .iter()
+                                .find(|a| a.name.eq_ignore_ascii_case(&name))
+                                .map(|a| a.id)
+                        {
+                            return Task::batch([
+                                scroll_chat_to_bottom(),
+                                self.delegate_to(responder, target, instruction),
+                            ]);
+                        }
+                        let mut message = ChatMessage::now(ChatRole::Assistant, reply.clone());
+                        message.usage = usage;
+                        self.chat_messages.push(message);
+                        self.persist_history(responder);
+                        return scroll_chat_to_bottom();
+                    }
+                    Err(error) => self.status = error,
+                }
+            }
+            Message::TeammateReplied(result) => {
+                self.chat_sending = false;
+                self.chat_activity = None;
+                let Some(mut delegation) = self.delegation.take() else {
+                    return Task::none();
+                };
+                let completion = match result {
+                    Ok(completion) => completion,
+                    Err(error) => {
+                        self.status = error;
+                        return Task::none();
+                    }
+                };
+                let reply = completion.content;
+
+                // The teammate may want to use its own tools (search email, read
+                // notes, …). Run reads immediately and loop; this is why a
+                // delegated Mailer can actually fetch the inbox instead of giving
+                // up. Writes by a delegated agent are not auto-approved — they
+                // fall through to prose and the lead/user sees the intent.
+                if let Some(call) = notiz_services::agents::parse_tool_call(&reply) {
+                    delegation
+                        .history
+                        .push(ChatMessage::now(ChatRole::Assistant, reply.clone()));
+                    if let Some(task) = self.run_teammate_tool(&mut delegation, &call) {
+                        self.delegation = Some(delegation);
+                        return task;
+                    }
+                    // Not a runnable read tool: record the failure and let the
+                    // teammate try again (bounded by tool_depth below).
+                }
+
+                // Prose answer: save to the teammate's own history (so its chat
+                // shows the call-and-response) and fold back to the lead.
+                if self
+                    .agent_config
+                    .agent(delegation.teammate)
+                    .is_some_and(|a| a.memory_enabled)
+                {
+                    let mut history = self.agent_memory.load_history(delegation.teammate);
+                    history.push(ChatMessage::now(ChatRole::Assistant, reply.clone()));
+                    let _ = self
+                        .agent_memory
+                        .save_history(delegation.teammate, &history);
+                }
+                let lead = delegation.lead;
+                self.chat_messages.push(ChatMessage {
+                    role: ChatRole::User,
+                    content: format!("[teammate reply]\n{reply}"),
+                    at: None,
+                    usage: None,
+                });
+                self.persist_history(lead);
+                return Task::batch([scroll_chat_to_bottom(), self.fire_completion(lead)]);
+            }
+            Message::TeammateToolFinished(result) => {
+                self.chat_sending = false;
+                let Some(mut delegation) = self.delegation.take() else {
+                    return Task::none();
+                };
+                let summary = match result {
+                    Ok(output) => output,
+                    Err(error) => format!("Tool error: {error}"),
+                };
+                delegation.history.push(ChatMessage::now(
+                    ChatRole::User,
+                    format!("[tool result]\n{summary}"),
+                ));
+                self.delegation = Some(delegation);
+                return self.fire_teammate();
+            }
+            Message::ToolFinished(agent_id, result) => {
+                let summary = match result {
+                    Ok(output) => output,
+                    Err(error) => format!("Tool error: {error}"),
+                };
+                // Feed the tool result back as context and let the model continue.
+                self.chat_messages.push(ChatMessage {
+                    role: ChatRole::User,
+                    content: format!("[tool result]\n{summary}"),
+                    at: None,
+                    usage: None,
+                });
+                self.persist_history(agent_id);
+                return self.fire_completion(agent_id);
+            }
+            Message::ApproveTool => {
+                if let Some(pending) = self.pending_tool.take() {
+                    if pending.plugin_id == "schedule_routine" {
+                        return self.save_routine_from(pending);
+                    }
+                    return self.execute_tool(pending);
+                }
+            }
+            Message::RejectTool => {
+                if let Some(pending) = self.pending_tool.take() {
+                    self.chat_messages.push(ChatMessage {
+                        role: ChatRole::User,
+                        content: "[tool declined by user]".to_owned(),
+                        at: None,
+                        usage: None,
+                    });
+                    self.persist_history(pending.agent_id);
+                    return self.fire_completion(pending.agent_id);
+                }
+            }
+            Message::ToggleHandoff(index) => {
+                if !self.expanded_handoffs.remove(&index) {
+                    self.expanded_handoffs.insert(index);
+                }
+            }
+            Message::ClearChat => {
+                self.chat_messages.clear();
+                self.pending_tool = None;
+                self.chat_activity = None;
+                self.expanded_handoffs.clear();
+                if let Some(id) = self.chat_agent {
+                    let _ = self.agent_memory.save_history(id, &[]);
+                }
+            }
+            Message::OpenAgentMenu(id) => {
+                self.agent_menu = Some((id, self.cursor_x, self.cursor_y));
+            }
+            Message::OpenAgentEditor(id) => {
+                self.agent_menu = None;
+                self.chat_agent = Some(id);
+                self.agent_config.selected_agent = Some(id);
+                self.chat_messages = self.agent_memory.load_history(id);
+                self.agent_config_open = true;
+                return self.open_agent_editor(Some(id));
+            }
+            Message::RequestConfirm(action) => {
+                self.agent_menu = None;
+                self.confirm = Some(action);
+            }
+            Message::ConfirmNo => {
+                self.confirm = None;
+            }
+            Message::ConfirmYes => {
+                if let Some(action) = self.confirm.take() {
+                    match action {
+                        ConfirmAction::DeleteAgent { id, .. } => {
+                            return self.update(Message::DeleteAgent(id));
+                        }
+                        ConfirmAction::ClearChat { .. } => {
+                            return self.update(Message::ClearChat);
+                        }
+                    }
+                }
+            }
+            Message::AgentEditorField(field) => {
+                if let Some(editor) = self.agent_editor.as_mut() {
+                    match field {
+                        AgentField::Name(value) => editor.name = value,
+                        AgentField::Model(value) => editor.model = value,
+                        AgentField::Memory(value) => editor.memory = value,
+                    }
+                    editor.dirty = true;
+                }
+            }
+            Message::AgentRoleAction(action) => {
+                let edit = action.is_edit();
+                self.agent_role.perform(action);
+                if edit && let Some(editor) = self.agent_editor.as_mut() {
+                    editor.dirty = true;
+                }
+            }
+            Message::AgentEditorSelectProvider(option) => {
+                let provider = if let Some(editor) = self.agent_editor.as_mut() {
+                    editor.provider_id = Some(option.id);
+                    editor.models.clear();
+                    editor.loading_models = true;
+                    editor.error = None;
+                    editor.dirty = true;
+                    self.model_options = combo_box::State::new(Vec::new());
+                    self.agent_config.provider(option.id).cloned()
+                } else {
+                    None
+                };
+                if let Some(provider) = provider {
+                    return Task::perform(
+                        notiz_services::agents::list_models(provider),
+                        |result| {
+                            Message::AgentEditorModelsFetched(
+                                result.map_err(|error| error.to_string()),
+                            )
+                        },
+                    );
+                }
+            }
+            Message::AgentEditorToggleMemory(enabled) => {
+                if let Some(editor) = self.agent_editor.as_mut() {
+                    editor.memory_enabled = enabled;
+                    editor.dirty = true;
+                }
+            }
+            Message::AgentEditorToggleDelegate(enabled) => {
+                if let Some(editor) = self.agent_editor.as_mut() {
+                    editor.can_delegate = enabled;
+                    editor.dirty = true;
+                }
+            }
+            Message::AgentEditorIcon(seed) => {
+                if let Some(editor) = self.agent_editor.as_mut() {
+                    editor.icon = seed;
+                    editor.dirty = true;
+                }
+            }
+            Message::AgentEditorColor(hex) => {
+                if let Some(editor) = self.agent_editor.as_mut() {
+                    editor.color = hex;
+                    editor.dirty = true;
+                }
+            }
+            Message::AgentEditorTeam(team_id) => {
+                if let Some(editor) = self.agent_editor.as_mut() {
+                    editor.team_id = team_id;
+                    editor.dirty = true;
+                }
+            }
+            Message::NewAgentTeam(team_id) => {
+                if let Some(draft) = self.new_agent.as_mut() {
+                    draft.team_id = team_id;
+                }
+            }
+            Message::TeamNameInput(value) => self.team_name_input = value,
+            Message::CreateTeam => {
+                let name = self.team_name_input.trim();
+                if !name.is_empty() {
+                    self.agent_config.teams.push(notiz_services::agents::Team {
+                        id: Uuid::new_v4(),
+                        name: name.to_owned(),
+                        lead: None,
+                    });
+                    self.team_name_input.clear();
+                    self.persist_agents();
+                }
+            }
+            Message::RenameTeam(id, value) => {
+                if let Some(team) = self.agent_config.teams.iter_mut().find(|t| t.id == id) {
+                    team.name = value;
+                    self.persist_agents();
+                }
+            }
+            Message::SetTeamLead(id, lead) => {
+                if let Some(team) = self.agent_config.teams.iter_mut().find(|t| t.id == id) {
+                    team.lead = lead;
+                    self.persist_agents();
+                }
+            }
+            Message::MoveTeam(id, up) => {
+                if let Some(index) = self.agent_config.teams.iter().position(|t| t.id == id) {
+                    let target = if up {
+                        index.checked_sub(1)
+                    } else if index + 1 < self.agent_config.teams.len() {
+                        Some(index + 1)
+                    } else {
+                        None
+                    };
+                    if let Some(target) = target {
+                        self.agent_config.teams.swap(index, target);
+                        self.persist_agents();
+                    }
+                }
+            }
+            Message::DeleteTeam(id) => {
+                self.agent_config.teams.retain(|t| t.id != id);
+                for agent in &mut self.agent_config.agents {
+                    if agent.team_id == Some(id) {
+                        agent.team_id = None;
+                    }
+                }
+                self.persist_agents();
+            }
+            Message::AgentEditorFetchModels => {
+                let provider = self
+                    .agent_editor
+                    .as_ref()
+                    .and_then(|editor| editor.provider_id)
+                    .and_then(|id| self.agent_config.provider(id))
+                    .cloned();
+                if let (Some(editor), Some(provider)) = (self.agent_editor.as_mut(), provider) {
+                    editor.loading_models = true;
+                    editor.error = None;
+                    return Task::perform(
+                        notiz_services::agents::list_models(provider),
+                        |result| {
+                            Message::AgentEditorModelsFetched(
+                                result.map_err(|error| error.to_string()),
+                            )
+                        },
+                    );
+                } else if let Some(editor) = self.agent_editor.as_mut() {
+                    editor.error = Some("Pick a source first (manage sources in Settings).".into());
+                }
+            }
+            Message::AgentEditorModelsFetched(result) => {
+                if let Some(editor) = self.agent_editor.as_mut() {
+                    editor.loading_models = false;
+                    match result {
+                        Ok(models) => {
+                            if editor.model.is_empty() {
+                                editor.model = models.first().cloned().unwrap_or_default();
+                            }
+                            self.model_options = combo_box::State::new(models.clone());
+                            editor.models = models;
+                        }
+                        Err(error) => editor.error = Some(error),
+                    }
+                }
+            }
+            Message::SaveAgentEditor => {
+                if let Some(mut editor) = self.agent_editor.take() {
+                    editor.role = self.agent_role.text();
+                    let agent_id = editor.id;
+                    self.commit_agent_editor(editor);
+                    self.persist_agents();
+                    // Keep the config panel open on the saved agent.
+                    if self.agent_config_open {
+                        let id = agent_id.or(self.chat_agent);
+                        return self.open_agent_editor(id);
+                    }
+                }
+            }
+            Message::DeleteAgent(id) => {
+                self.agent_config.agents.retain(|agent| agent.id != id);
+                let _ = self.agent_memory.forget(id);
+                if self.chat_agent == Some(id) {
+                    self.chat_agent = self.agent_config.agents.first().map(|agent| agent.id);
+                    self.agent_config.selected_agent = self.chat_agent;
+                    self.chat_messages = self
+                        .chat_agent
+                        .map(|id| self.agent_memory.load_history(id))
+                        .unwrap_or_default();
+                }
+                self.agent_editor = None;
+                self.agent_config_open = false;
+                self.persist_agents();
+            }
+            Message::ToggleAgentConfig => {
+                self.agent_config_open = !self.agent_config_open;
+                if self.agent_config_open {
+                    return self.open_agent_editor(self.chat_agent);
+                }
+                // Keep the editor alive so the panel can slide out; the tick
+                // drops it once the animated width reaches zero.
+            }
+            Message::OpenNewAgent => self.new_agent = Some(NewAgentDraft::default()),
+            Message::CancelNewAgent => self.new_agent = None,
+            Message::NewAgentName(value) => {
+                if let Some(draft) = self.new_agent.as_mut() {
+                    draft.name = value;
+                }
+            }
+            Message::NewAgentIcon(icon) => {
+                if let Some(draft) = self.new_agent.as_mut() {
+                    draft.icon = icon;
+                }
+            }
+            Message::NewAgentColor(color) => {
+                if let Some(draft) = self.new_agent.as_mut() {
+                    draft.color = color;
+                }
+            }
+            Message::CreateAgent => {
+                if let Some(draft) = self.new_agent.take() {
+                    // Reuse the first existing provider (seeded Driva) so the new
+                    // agent can chat immediately; the model is tuned afterwards.
+                    let provider_id = self
+                        .agent_config
+                        .providers
+                        .first()
+                        .map(|provider| provider.id);
+                    let (provider_id, model) = match provider_id {
+                        Some(id) => (id, "gpt-6.1-terra".to_owned()),
+                        None => {
+                            let provider = Provider {
+                                id: Uuid::new_v4(),
+                                name: "Driva".to_owned(),
+                                base_url: "http://ai-server.netbird.driva.io:8317/v1".to_owned(),
+                                credential: Credential::Env {
+                                    var: "OPENAI_API_KEY".to_owned(),
+                                },
+                            };
+                            let id = provider.id;
+                            self.agent_config.providers.push(provider);
+                            (id, "gpt-6.1-terra".to_owned())
+                        }
+                    };
+                    let name = if draft.name.trim().is_empty() {
+                        "Agent".to_owned()
+                    } else {
+                        draft.name.trim().to_owned()
+                    };
+                    let agent = Agent {
+                        id: Uuid::new_v4(),
+                        name,
+                        provider_id,
+                        model,
+                        role: "You are a concise, helpful assistant.".to_owned(),
+                        icon: draft.icon,
+                        color: draft.color,
+                        memory_enabled: true,
+                        // Brain (notes + shared memory) is on by default so a
+                        // new agent can remember/recall out of the box; the user
+                        // can turn it off in the agent's plugins.
+                        enabled_plugins: vec![plugins::BRAIN_ID.to_owned()],
+                        team_id: draft.team_id,
+                        can_delegate: false,
+                    };
+                    let id = agent.id;
+                    self.agent_config.agents.push(agent);
+                    self.chat_agent = Some(id);
+                    self.agent_config.selected_agent = Some(id);
+                    self.chat_messages.clear();
+                    self.agent_config_open = true;
+                    let task = self.open_agent_editor(Some(id));
+                    self.persist_agents();
+                    return task;
+                }
+            }
+            Message::OpenSettings => {
+                self.settings_open = true;
+                self.source_editor = None;
+            }
+            Message::CloseSettings => {
+                self.settings_open = false;
+                self.source_editor = None;
+            }
+            Message::NewSource => {
+                self.source_editor = Some(SourceEditor {
+                    use_env: true,
+                    key_var: "OPENAI_API_KEY".to_owned(),
+                    ..SourceEditor::default()
+                });
+            }
+            Message::EditSource(id) => {
+                if let Some(provider) = self.agent_config.provider(id) {
+                    let (key_var, inline_key, use_env) = match &provider.credential {
+                        Credential::Env { var } => (var.clone(), String::new(), true),
+                        Credential::Inline { key } => {
+                            ("OPENAI_API_KEY".to_owned(), key.clone(), false)
+                        }
+                        Credential::None => ("OPENAI_API_KEY".to_owned(), String::new(), false),
+                    };
+                    self.source_editor = Some(SourceEditor {
+                        id: Some(id),
+                        name: provider.name.clone(),
+                        base_url: provider.base_url.clone(),
+                        key_var,
+                        inline_key,
+                        use_env,
+                    });
+                }
+            }
+            Message::DeleteSource(id) => {
+                self.agent_config.providers.retain(|p| p.id != id);
+                self.source_editor = None;
+                self.persist_agents();
+            }
+            Message::SourceField(field) => {
+                if let Some(editor) = self.source_editor.as_mut() {
+                    match field {
+                        SourceField::Name(value) => editor.name = value,
+                        SourceField::BaseUrl(value) => editor.base_url = value,
+                        SourceField::KeyVar(value) => editor.key_var = value,
+                        SourceField::InlineKey(value) => editor.inline_key = value,
+                    }
+                }
+            }
+            Message::SourceToggleEnv(use_env) => {
+                if let Some(editor) = self.source_editor.as_mut() {
+                    editor.use_env = use_env;
+                }
+            }
+            Message::CancelSource => self.source_editor = None,
+            Message::SaveSource => {
+                if let Some(editor) = self.source_editor.take() {
+                    let credential = editor.credential();
+                    let name = if editor.name.trim().is_empty() {
+                        "Source".to_owned()
+                    } else {
+                        editor.name.trim().to_owned()
+                    };
+                    let base_url = editor.base_url.trim().to_owned();
+                    if let Some(id) = editor.id {
+                        if let Some(provider) =
+                            self.agent_config.providers.iter_mut().find(|p| p.id == id)
+                        {
+                            provider.name = name;
+                            provider.base_url = base_url;
+                            provider.credential = credential;
+                        }
+                    } else {
+                        self.agent_config.providers.push(Provider {
+                            id: Uuid::new_v4(),
+                            name,
+                            base_url,
+                            credential,
+                        });
+                    }
+                    self.persist_agents();
+                }
+            }
+            Message::SettingsTab(tab) => {
+                self.settings_tab = tab;
+                self.source_editor = None;
+            }
+            Message::TogglePlugin(id, on) => {
+                self.agent_config.plugin_mut(&id).enabled = on;
+                self.persist_agents();
+            }
+            Message::PluginClientId(id, value) => {
+                self.agent_config.plugin_mut(&id).client_id = value;
+                self.persist_agents();
+            }
+            Message::PluginClientSecret(id, value) => {
+                self.agent_config.plugin_mut(&id).client_secret = value;
+                self.persist_agents();
+            }
+            Message::ConnectPlugin(id) => {
+                // Build the OAuth config from the spec + the client id/secret the
+                // user pasted, then run the loopback flow in the background. The
+                // browser opens; we wait for the redirect and token exchange.
+                let state = self.agent_config.plugin_mut(&id).clone();
+                if !state.has_client() {
+                    self.status =
+                        "Add the OAuth client id and secret from Google Cloud first.".to_owned();
+                } else if let Some(config) =
+                    plugins::spec(&id).and_then(|spec| spec.oauth_config(&state))
+                {
+                    self.persist_agents();
+                    self.connecting_plugin = Some(id.clone());
+                    self.status = "Opening your browser to sign in…".to_owned();
+                    let plugin_id = id.clone();
+                    return Task::perform(notiz_services::oauth::connect(config), move |result| {
+                        Message::PluginConnected(
+                            plugin_id.clone(),
+                            result
+                                .map(|conn| ConnectedAccount {
+                                    id: conn.account_id,
+                                    label: conn.label,
+                                })
+                                .map_err(|error| error.to_string()),
+                        )
+                    });
+                }
+                self.persist_agents();
+            }
+            Message::PluginConnected(id, result) => {
+                if self.connecting_plugin.as_deref() == Some(id.as_str()) {
+                    self.connecting_plugin = None;
+                }
+                match result {
+                    Ok(account) => {
+                        let label = account.label.clone();
+                        let state = self.agent_config.plugin_mut(&id);
+                        // Replace an existing connection with the same label.
+                        state.accounts.retain(|a| a.label != account.label);
+                        state.accounts.push(account);
+                        self.status = format!("Connected {label}.");
+                        self.persist_agents();
+                    }
+                    Err(error) => self.status = format!("Sign-in failed: {error}"),
+                }
+            }
+            Message::DisconnectPlugin(id, account) => {
+                notiz_services::oauth::forget_refresh_token(account);
+                self.agent_config
+                    .plugin_mut(&id)
+                    .accounts
+                    .retain(|existing| existing.id != account);
+                self.persist_agents();
+            }
+            Message::ToggleAgentPlugin(id, on) => {
+                if let Some(editor) = self.agent_editor.as_mut() {
+                    editor.enabled_plugins.retain(|existing| existing != &id);
+                    if on {
+                        editor.enabled_plugins.push(id);
+                    }
+                    editor.dirty = true;
+                }
+            }
         }
         Task::none()
+    }
+
+    fn persist_agents(&mut self) {
+        if let Err(error) = self.agent_store.save(&self.agent_config) {
+            self.status = format!("Could not save agents: {error}");
+        }
+    }
+
+    /// Names of the other agents this agent may delegate to. Only agents with
+    /// the `can_delegate` permission get teammates; peers without it return an
+    /// empty list, so delegation can't loop back into a chain.
+    fn teammates_for(&self, agent_id: Uuid) -> Vec<String> {
+        if !self
+            .agent_config
+            .agent(agent_id)
+            .is_some_and(|a| a.can_delegate)
+        {
+            return Vec::new();
+        }
+        self.agent_config
+            .agents
+            .iter()
+            .filter(|a| a.id != agent_id)
+            .map(|a| a.name.clone())
+            .collect()
+    }
+
+    /// A one-line preview of an agent's last reply, for the rail cards. If the
+    /// agent's latest turn is a tool call, shows a friendly "Using <tool>…"
+    /// instead of the raw JSON; otherwise strips markdown so the card shows
+    /// clean prose, not raw syntax.
+    fn agent_preview(&self, agent_id: Uuid) -> String {
+        let history = self.agent_memory.load_history(agent_id);
+        // If the most recent assistant turn is a tool call, surface the action.
+        if let Some(last) = history.iter().rev().find(|m| m.role == ChatRole::Assistant)
+            && let Some(call) = notiz_services::agents::parse_tool_call(&last.content)
+        {
+            return format!("Using {}…", call.tool.replace('_', " "));
+        }
+        history
+            .into_iter()
+            .rev()
+            .find(|m| {
+                m.role == ChatRole::Assistant
+                    && notiz_services::agents::parse_tool_call(&m.content).is_none()
+            })
+            .map(|m| plain_preview(&m.content))
+            .unwrap_or_default()
+    }
+
+    /// Persists chat history for `agent` when it has memory enabled.
+    fn persist_history(&self, agent_id: Uuid) {
+        if self
+            .agent_config
+            .agent(agent_id)
+            .is_some_and(|agent| agent.memory_enabled)
+        {
+            let _ = self
+                .agent_memory
+                .save_history(agent_id, &self.chat_messages);
+        }
+    }
+
+    /// The shared cross-agent memory block for the system prompt, or `None`
+    /// when `agent` doesn't have the Brain plugin enabled (memory lives in the
+    /// Brain plugin; disabling it turns off remember/recall). When enabled, the
+    /// block always advertises `remember`/`recall` and appends a compact index
+    /// of existing facts (with dates) when there are any.
+    fn shared_memory_prompt(&self, agent: &Agent) -> Option<String> {
+        let ready = self.agent_config.ready_plugins();
+        if !agent
+            .enabled_plugins
+            .iter()
+            .any(|id| id == plugins::BRAIN_ID)
+            || !ready.iter().any(|id| id == plugins::BRAIN_ID)
+        {
+            return None;
+        }
+        let index =
+            notiz_services::shared_memory::SharedMemoryStore::for_vault(self.services.vault_path())
+                .index();
+        let mut block = String::from(
+            "# Shared Memory\nYou have a persistent memory shared with all agents. When you \
+             learn a durable fact (a user preference, decision, or lasting project fact), or the \
+             user asks you to remember something, save it by replying with ONLY the JSON \
+             {\"tool\":\"remember\",\"args\":{\"text\":\"…\",\"tags\":\"comma,separated\"}}. \
+             Read saved facts with {\"tool\":\"recall\",\"args\":{\"query\":\"…\"}} or by tag. \
+             Do not save whole conversations — only durable facts.",
+        );
+        if !index.trim().is_empty() {
+            block.push_str("\nSaved facts (date · [tags] · summary; recall to read in full):\n");
+            block.push_str(&index);
+        }
+        Some(block)
+    }
+
+    /// Builds the full message list (system prompt + tools + transcript) and
+    /// fires a completion for `agent_id`, setting the "thinking" state.
+    fn fire_completion(&mut self, agent_id: Uuid) -> Task<Message> {
+        let Some(agent) = self.agent_config.agent(agent_id).cloned() else {
+            return Task::none();
+        };
+        let Some(provider) = self.agent_config.provider(agent.provider_id).cloned() else {
+            self.status = "This agent has no provider".into();
+            return Task::none();
+        };
+        let memory = if agent.memory_enabled {
+            self.agent_memory.load_memory(agent_id)
+        } else {
+            String::new()
+        };
+        let team = self.teammates_for(agent_id);
+        self.chat_sending = true;
+
+        let mut messages = Vec::new();
+        if let Some(mut system) =
+            notiz_services::agents::compose_system_prompt_with_team(&agent.role, &memory, &team)
+        {
+            if let Some(tools) = self.tools_prompt_for(&agent) {
+                system.content.push_str("\n\n");
+                system.content.push_str(&tools);
+            }
+            if let Some(shared) = self.shared_memory_prompt(&agent) {
+                system.content.push_str("\n\n");
+                system.content.push_str(&shared);
+            }
+            messages.push(system);
+        } else if let Some(tools) = self.tools_prompt_for(&agent) {
+            let mut content = tools;
+            if let Some(shared) = self.shared_memory_prompt(&agent) {
+                content.push_str("\n\n");
+                content.push_str(&shared);
+            }
+            messages.push(ChatMessage {
+                role: ChatRole::System,
+                content,
+                at: None,
+                usage: None,
+            });
+        } else if let Some(shared) = self.shared_memory_prompt(&agent) {
+            messages.push(ChatMessage {
+                role: ChatRole::System,
+                content: shared,
+                at: None,
+                usage: None,
+            });
+        }
+        messages.extend(self.chat_messages.iter().cloned());
+        let model = agent.model.clone();
+        Task::perform(
+            notiz_services::agents::complete(provider, model, messages),
+            move |result| Message::ChatReplied(agent_id, result.map_err(|error| error.to_string())),
+        )
+    }
+
+    /// The "# Tools" prompt for this agent, listing the tools of every plugin it
+    /// has enabled that is also ready globally, plus connected account labels.
+    fn tools_prompt_for(&self, agent: &Agent) -> Option<String> {
+        let ready = self.agent_config.ready_plugins();
+        let mut tools = Vec::new();
+        let mut accounts = Vec::new();
+        for id in &agent.enabled_plugins {
+            if !ready.contains(id) {
+                continue;
+            }
+            if let Some(spec) = plugins::spec(id) {
+                tools.extend(spec.tools);
+            }
+            if let Some(state) = self.agent_config.plugin(id) {
+                accounts.extend(state.accounts.iter().map(|account| account.label.clone()));
+            }
+        }
+        notiz_services::agents::tools_prompt(&tools, &accounts)
+    }
+
+    /// Inspects a model reply for a tool call. Returns a task when a tool is
+    /// being run (read) or when an approval card is shown (write); `None` means
+    /// the reply is ordinary prose to display.
+    fn handle_tool_reply(&mut self, agent_id: Uuid, reply: &str) -> Option<Task<Message>> {
+        let call = notiz_services::agents::parse_tool_call(reply)?;
+        // Record the intent so the transcript shows what the agent did.
+        self.chat_messages.push(ChatMessage {
+            role: ChatRole::Assistant,
+            content: reply.to_owned(),
+            at: None,
+            usage: None,
+        });
+        self.persist_history(agent_id);
+
+        // `schedule_routine` is a built-in (not a plugin) write tool: it saves a
+        // recurring prompt. Show the approval card and let ApproveTool persist it.
+        if call.tool == "schedule_routine" {
+            self.chat_sending = false;
+            self.pending_tool = Some(PendingTool {
+                agent_id,
+                plugin_id: "schedule_routine".to_owned(),
+                account_id: Uuid::nil(),
+                account_label: String::new(),
+                call,
+            });
+            return Some(Task::none());
+        }
+
+        // Find which enabled plugin owns this tool and whether it is a write.
+        let agent = self.agent_config.agent(agent_id)?.clone();
+        let ready = self.agent_config.ready_plugins();
+        let mut owner: Option<(plugins::PluginSpec, bool)> = None;
+        for id in &agent.enabled_plugins {
+            if !ready.contains(id) {
+                continue;
+            }
+            if let Some(spec) = plugins::spec(id)
+                && let Some(tool) = spec.tools.iter().find(|tool| tool.name == call.tool)
+            {
+                let write = tool.write;
+                owner = Some((spec, write));
+                break;
+            }
+        }
+        let Some((spec, write)) = owner else {
+            // The model named a tool the agent can't use; tell it so it recovers.
+            self.chat_messages.push(ChatMessage {
+                role: ChatRole::User,
+                content: format!("[tool error] '{}' is not available.", call.tool),
+                at: None,
+                usage: None,
+            });
+            self.persist_history(agent_id);
+            return Some(self.fire_completion(agent_id));
+        };
+
+        // The Brain plugin is local (no account/OAuth): it acts on the vault
+        // directly. Read tools run now; writes wait for the user's Approve.
+        if spec.id == plugins::BRAIN_ID {
+            let pending = PendingTool {
+                agent_id,
+                plugin_id: spec.id.clone(),
+                account_id: Uuid::nil(),
+                account_label: String::new(),
+                call,
+            };
+            if write {
+                self.chat_sending = false;
+                self.pending_tool = Some(pending);
+                return Some(Task::none());
+            }
+            self.tool_depth += 1;
+            if self.tool_depth > 6 {
+                self.chat_sending = false;
+                return Some(Task::none());
+            }
+            return Some(self.execute_tool(pending));
+        }
+
+        // Resolve the account (named, else the plugin's only one).
+        let Some(state) = self.agent_config.plugin(&spec.id) else {
+            return Some(self.fire_completion(agent_id));
+        };
+        let account = match &call.account {
+            Some(label) => state
+                .accounts
+                .iter()
+                .find(|account| account.label.eq_ignore_ascii_case(label))
+                .or_else(|| state.accounts.first()),
+            None => state.accounts.first(),
+        };
+        let Some(account) = account.cloned() else {
+            self.chat_messages.push(ChatMessage {
+                role: ChatRole::User,
+                content: "[tool error] no connected account.".to_owned(),
+                at: None,
+                usage: None,
+            });
+            self.persist_history(agent_id);
+            return Some(self.fire_completion(agent_id));
+        };
+
+        let pending = PendingTool {
+            agent_id,
+            plugin_id: spec.id.clone(),
+            account_id: account.id,
+            account_label: account.label.clone(),
+            call,
+        };
+
+        if write {
+            // Write tools wait for the user's Approve in the chat.
+            self.chat_sending = false;
+            self.pending_tool = Some(pending);
+            Some(Task::none())
+        } else {
+            // Read tools run immediately, bounded to avoid runaway loops.
+            self.tool_depth += 1;
+            if self.tool_depth > 6 {
+                self.chat_sending = false;
+                return Some(Task::none());
+            }
+            Some(self.execute_tool(pending))
+        }
+    }
+
+    /// Saves an approved `schedule_routine` call as a persisted routine, then
+    /// lets the agent acknowledge it in the chat.
+    fn save_routine_from(&mut self, pending: PendingTool) -> Task<Message> {
+        let title = {
+            let raw = pending.call.arg("title").trim();
+            if raw.is_empty() {
+                "Routine".to_owned()
+            } else {
+                raw.to_owned()
+            }
+        };
+        let prompt = pending.call.arg("prompt").trim().to_owned();
+        let every_minutes = pending
+            .call
+            .arg("every_minutes")
+            .trim()
+            .parse::<i64>()
+            .unwrap_or(1440)
+            .max(1);
+        let now = chrono::Utc::now().timestamp();
+        let routine = notiz_services::agents::Routine {
+            id: Uuid::new_v4(),
+            agent_id: pending.agent_id,
+            title: title.clone(),
+            prompt,
+            every_minutes,
+            enabled: true,
+            next_run: now + every_minutes * 60,
+        };
+        self.agent_config.routines.push(routine);
+        self.persist_agents();
+        // Feed a confirmation back so the agent closes the loop in prose.
+        self.chat_messages.push(ChatMessage {
+            role: ChatRole::User,
+            content: format!(
+                "[tool result]\nRoutine '{title}' saved; it will run every {every_minutes} minute(s)."
+            ),
+            at: None,
+            usage: None,
+        });
+        self.persist_history(pending.agent_id);
+        self.fire_completion(pending.agent_id)
+    }
+
+    /// Checks all enabled routines and fires any whose time has come. Called on
+    /// the periodic tick; returns a task that runs the first due routine.
+    fn due_routines(&mut self) -> Task<Message> {
+        let now = chrono::Utc::now().timestamp();
+        let due: Vec<Uuid> = self
+            .agent_config
+            .routines
+            .iter()
+            .filter(|r| r.enabled && r.next_run <= now)
+            .map(|r| r.id)
+            .collect();
+        if due.is_empty() {
+            return Task::none();
+        }
+        // Advance every due routine's next slot up front so we don't re-fire.
+        for id in &due {
+            if let Some(r) = self.agent_config.routines.iter_mut().find(|r| r.id == *id) {
+                r.advance_past(now);
+            }
+        }
+        self.persist_agents();
+        if self.chat_sending {
+            return Task::none();
+        }
+        // Run the first due routine; the rest catch up on later ticks.
+        Task::done(Message::RunRoutine(due[0]))
+    }
+
+    /// Runs a routine's saved prompt as if the user had sent it to the agent,
+    /// switching the chat to that agent so the result is visible.
+    fn run_routine(&mut self, id: Uuid) -> Task<Message> {
+        let Some(routine) = self.agent_config.routines.iter().find(|r| r.id == id) else {
+            return Task::none();
+        };
+        let agent_id = routine.agent_id;
+        let prompt = routine.prompt.clone();
+        let title = routine.title.clone();
+        if self.agent_config.agent(agent_id).is_none() || self.chat_sending {
+            return Task::none();
+        }
+        if self.chat_agent != Some(agent_id) {
+            self.chat_messages = self.agent_memory.load_history(agent_id);
+            self.chat_agent = Some(agent_id);
+            self.agent_config.selected_agent = Some(agent_id);
+        }
+        self.chat_messages.push(ChatMessage::now(
+            ChatRole::User,
+            format!("[routine: {title}]\n{prompt}"),
+        ));
+        self.tool_depth = 0;
+        self.persist_history(agent_id);
+        Task::batch([scroll_chat_to_bottom(), self.fire_completion(agent_id)])
+    }
+
+    /// Executes a (read or already-approved write) tool and routes its result
+    /// back into the conversation.
+    fn execute_tool(&mut self, pending: PendingTool) -> Task<Message> {
+        let agent_id = pending.agent_id;
+        // Brain tools act on the local vault — run them synchronously, refresh
+        // the note tree when they change it, then continue the conversation.
+        if pending.plugin_id == plugins::BRAIN_ID {
+            let output = notiz_services::brain::run_tool(&self.services, &pending.call);
+            let changed = matches!(
+                pending.call.tool.as_str(),
+                "create_note" | "append_note" | "edit_note" | "replace_in_note" | "set_tags"
+            );
+            if changed && let Ok(snapshot) = self.services.refresh() {
+                self.apply_snapshot(snapshot);
+            }
+            return Task::done(Message::ToolFinished(agent_id, Ok(output)));
+        }
+        let Some(state) = self.agent_config.plugin(&pending.plugin_id) else {
+            return Task::none();
+        };
+        let Some(spec) = plugins::spec(&pending.plugin_id) else {
+            return Task::none();
+        };
+        let Some(config) = spec.oauth_config(state) else {
+            return Task::none();
+        };
+        self.chat_sending = true;
+        self.chat_activity = Some(format!("Consulting {}…", spec.name));
+        Task::perform(
+            notiz_services::google::run_tool(config, pending.account_id, pending.call),
+            move |result| {
+                Message::ToolFinished(agent_id, result.map_err(|error| error.to_string()))
+            },
+        )
+    }
+
+    /// Hands a task from `lead` to a teammate `target`: shows the handoff in the
+    /// lead's chat, records the exchange in the teammate's own history (so its
+    /// chat shows it was called by the lead), and fires the teammate's
+    /// completion. The reply returns via [`Message::TeammateReplied`] so the
+    /// lead can fold it into a final answer.
+    fn delegate_to(&mut self, lead: Uuid, target: Uuid, instruction: String) -> Task<Message> {
+        let Some(agent) = self.agent_config.agent(target).cloned() else {
+            return Task::none();
+        };
+        if self.agent_config.provider(agent.provider_id).is_none() {
+            return Task::none();
+        }
+        let lead_name = self
+            .agent_config
+            .agent(lead)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| "a teammate".to_owned());
+
+        // Shown in the lead's chat as a compact, expandable handoff chip.
+        self.chat_messages.push(ChatMessage::now(
+            ChatRole::User,
+            format!("[handoff to {}] {instruction}", agent.name),
+        ));
+        self.persist_history(lead);
+
+        // The teammate's working transcript for this handoff starts from its own
+        // saved history plus the lead's request, framed as coming from the lead.
+        let request = format!("(from {lead_name}) {instruction}");
+        let mut history = self.agent_memory.load_history(target);
+        history.push(ChatMessage::now(ChatRole::User, request));
+        if agent.memory_enabled {
+            let _ = self.agent_memory.save_history(target, &history);
+        }
+
+        self.delegation = Some(Delegation {
+            lead,
+            teammate: target,
+            history,
+            tool_depth: 0,
+        });
+        self.fire_teammate()
+    }
+
+    /// Fires a completion for the current delegation's teammate using its
+    /// working transcript. Reused after each of the teammate's own tool calls,
+    /// so a delegated agent can search email, read notes, etc. before answering.
+    fn fire_teammate(&mut self) -> Task<Message> {
+        let Some(delegation) = self.delegation.clone() else {
+            return Task::none();
+        };
+        let Some(agent) = self.agent_config.agent(delegation.teammate).cloned() else {
+            return Task::none();
+        };
+        let Some(provider) = self.agent_config.provider(agent.provider_id).cloned() else {
+            return Task::none();
+        };
+        let memory = if agent.memory_enabled {
+            self.agent_memory.load_memory(delegation.teammate)
+        } else {
+            String::new()
+        };
+        self.chat_sending = true;
+
+        let mut messages = Vec::new();
+        if let Some(mut system) =
+            notiz_services::agents::compose_system_prompt_with_team(&agent.role, &memory, &[])
+        {
+            if let Some(tools) = self.tools_prompt_for(&agent) {
+                system.content.push_str("\n\n");
+                system.content.push_str(&tools);
+            }
+            if let Some(shared) = self.shared_memory_prompt(&agent) {
+                system.content.push_str("\n\n");
+                system.content.push_str(&shared);
+            }
+            messages.push(system);
+        }
+        messages.extend(delegation.history.iter().cloned());
+
+        let model = agent.model.clone();
+        Task::perform(
+            notiz_services::agents::complete(provider, model, messages),
+            |result| Message::TeammateReplied(result.map_err(|error| error.to_string())),
+        )
+    }
+
+    /// Runs a read tool a delegated teammate asked for and returns a task that
+    /// continues its loop, or `None` when the call isn't a runnable read (write,
+    /// unknown tool, no account) — in which case the caller treats the reply as
+    /// prose. Mirrors [`Self::handle_tool_reply`] but for the delegation loop.
+    fn run_teammate_tool(
+        &mut self,
+        delegation: &mut Delegation,
+        call: &notiz_services::agents::ToolCall,
+    ) -> Option<Task<Message>> {
+        delegation.tool_depth += 1;
+        if delegation.tool_depth > 6 {
+            return None;
+        }
+        let agent = self.agent_config.agent(delegation.teammate)?.clone();
+        let ready = self.agent_config.ready_plugins();
+        // Find the enabled plugin that owns this tool and whether it's a write.
+        let mut owner: Option<(plugins::PluginSpec, bool)> = None;
+        for id in &agent.enabled_plugins {
+            if !ready.contains(id) {
+                continue;
+            }
+            if let Some(spec) = plugins::spec(id)
+                && let Some(write) = spec
+                    .tools
+                    .iter()
+                    .find(|tool| tool.name == call.tool)
+                    .map(|tool| tool.write)
+            {
+                owner = Some((spec, write));
+                break;
+            }
+        }
+        let (spec, write) = owner?;
+        // A delegated agent's writes are not auto-approved; let it fall to prose.
+        if write {
+            return None;
+        }
+
+        // Brain reads act on the local vault synchronously.
+        if spec.id == plugins::BRAIN_ID {
+            let output = notiz_services::brain::run_tool(&self.services, call);
+            return Some(Task::done(Message::TeammateToolFinished(Ok(output))));
+        }
+
+        // Google reads need a connected account.
+        let state = self.agent_config.plugin(&spec.id)?;
+        let config = spec.oauth_config(state)?;
+        let account = match &call.account {
+            Some(label) => state
+                .accounts
+                .iter()
+                .find(|a| a.label.eq_ignore_ascii_case(label))
+                .or_else(|| state.accounts.first()),
+            None => state.accounts.first(),
+        }?
+        .clone();
+        self.chat_sending = true;
+        self.chat_activity = Some(format!("Consulting {}…", spec.name));
+        Some(Task::perform(
+            notiz_services::google::run_tool(config, account.id, call.clone()),
+            |result| Message::TeammateToolFinished(result.map_err(|error| error.to_string())),
+        ))
+    }
+
+    /// Opens the agent editor for `id`: builds the draft, mirrors the role into
+    /// the multiline editor, resets the model combo box, and kicks off a model
+    /// fetch so the dropdown autocompletes without a manual button.
+    fn open_agent_editor(&mut self, id: Option<Uuid>) -> Task<Message> {
+        let editor = self.build_agent_editor(id);
+        self.agent_role = text_editor::Content::with_text(&editor.role);
+        self.model_options = combo_box::State::new(Vec::new());
+        let provider = editor
+            .provider_id
+            .and_then(|id| self.agent_config.provider(id))
+            .cloned();
+        self.agent_editor = Some(editor);
+        if let Some(provider) = provider {
+            if let Some(ed) = self.agent_editor.as_mut() {
+                ed.loading_models = true;
+            }
+            Task::perform(notiz_services::agents::list_models(provider), |result| {
+                Message::AgentEditorModelsFetched(result.map_err(|error| error.to_string()))
+            })
+        } else {
+            Task::none()
+        }
+    }
+
+    /// Builds the editor draft, pre-filled when editing an existing agent.
+    fn build_agent_editor(&self, id: Option<Uuid>) -> AgentEditor {
+        if let Some(agent) = id.and_then(|id| self.agent_config.agent(id)) {
+            AgentEditor {
+                id,
+                name: agent.name.clone(),
+                provider_id: Some(agent.provider_id),
+                model: agent.model.clone(),
+                role: agent.role.clone(),
+                memory: self.agent_memory.load_memory(agent.id),
+                memory_enabled: agent.memory_enabled,
+                icon: agent.icon.clone(),
+                color: agent.color.clone(),
+                enabled_plugins: agent.enabled_plugins.clone(),
+                team_id: agent.team_id,
+                can_delegate: agent.can_delegate,
+                models: Vec::new(),
+                loading_models: false,
+                error: None,
+                // Existing agent opens clean; a brand-new draft is dirty so it
+                // can be saved immediately.
+                dirty: false,
+            }
+        } else {
+            AgentEditor {
+                id: None,
+                name: "New agent".to_owned(),
+                provider_id: self.agent_config.providers.first().map(|p| p.id),
+                model: String::new(),
+                role: "You are a concise, helpful assistant.".to_owned(),
+                memory: String::new(),
+                memory_enabled: true,
+                icon: "0".to_owned(),
+                color: AGENT_COLORS[0].to_owned(),
+                enabled_plugins: vec![plugins::BRAIN_ID.to_owned()],
+                team_id: None,
+                can_delegate: false,
+                models: Vec::new(),
+                loading_models: false,
+                error: None,
+                dirty: true,
+            }
+        }
+    }
+
+    /// Writes the editor draft back into the config. The source (provider) is
+    /// chosen from the shared list, not edited here.
+    fn commit_agent_editor(&mut self, editor: AgentEditor) {
+        let Some(provider_id) = editor
+            .provider_id
+            .or_else(|| self.agent_config.providers.first().map(|p| p.id))
+        else {
+            self.status = "Add a source in Settings before creating an agent.".to_owned();
+            return;
+        };
+        let name = if editor.name.trim().is_empty() {
+            "Agent".to_owned()
+        } else {
+            editor.name.trim().to_owned()
+        };
+        if let Some(id) = editor.id {
+            if let Some(agent) = self.agent_config.agents.iter_mut().find(|a| a.id == id) {
+                agent.name = name;
+                agent.provider_id = provider_id;
+                agent.model = editor.model.trim().to_owned();
+                agent.role = editor.role.clone();
+                agent.memory_enabled = editor.memory_enabled;
+                agent.icon = editor.icon.clone();
+                agent.color = editor.color.clone();
+                agent.enabled_plugins = editor.enabled_plugins.clone();
+                agent.team_id = editor.team_id;
+                agent.can_delegate = editor.can_delegate;
+            }
+            let _ = self.agent_memory.save_memory(id, &editor.memory);
+        } else {
+            let agent = Agent {
+                id: Uuid::new_v4(),
+                name,
+                provider_id,
+                model: editor.model.trim().to_owned(),
+                role: editor.role.clone(),
+                icon: editor.icon.clone(),
+                color: editor.color.clone(),
+                memory_enabled: editor.memory_enabled,
+                enabled_plugins: editor.enabled_plugins.clone(),
+                team_id: editor.team_id,
+                can_delegate: editor.can_delegate,
+            };
+            let id = agent.id;
+            self.agent_config.agents.push(agent);
+            self.chat_agent = Some(id);
+            self.agent_config.selected_agent = Some(id);
+            let _ = self.agent_memory.save_memory(id, &editor.memory);
+        }
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -1733,20 +3682,28 @@ impl Notiz {
             .interaction(mouse::Interaction::ResizingHorizontally)
             .into()
         };
-        let base: Element<'_, Message> = container(
-            row![
-                self.sidebar(),
-                resize_handle,
-                self.main_workspace(),
-                self.inspector_panel()
-            ]
+        let base: Element<'_, Message> = if self.app_view == AppView::Agents {
+            container(self.agents_view())
+                .width(Fill)
+                .height(Fill)
+                .style(|_| theme::panel(BACKGROUND, Color::TRANSPARENT, 0.0))
+                .into()
+        } else {
+            container(
+                row![
+                    self.sidebar(),
+                    resize_handle,
+                    self.main_workspace(),
+                    self.inspector_panel()
+                ]
+                .width(Fill)
+                .height(Fill),
+            )
             .width(Fill)
-            .height(Fill),
-        )
-        .width(Fill)
-        .height(Fill)
-        .style(|_| theme::panel(BACKGROUND, Color::TRANSPARENT, 0.0))
-        .into();
+            .height(Fill)
+            .style(|_| theme::panel(BACKGROUND, Color::TRANSPARENT, 0.0))
+            .into()
+        };
 
         if !self.palette_open && !self.vault_manager_open {
             if let Some(menu) = &self.context_menu {
@@ -1815,6 +3772,7 @@ impl Notiz {
         }
 
         let header = row![
+            self.view_toggle(),
             Space::new().width(Fill),
             self.soft_icon_button("\u{E09A}", "Commands · Ctrl+K", Message::TogglePalette),
             self.soft_icon_button(
@@ -1822,7 +3780,7 @@ impl Notiz {
                 "New note or folder",
                 Message::OpenTreeContext(TreeContextTarget::Root)
             ),
-            self.soft_icon_button("\u{E21C}", "Collapse panel", Message::ToggleSidebar),
+            self.bare_icon_button("\u{E21C}", "Collapse panel", Message::ToggleSidebar),
         ]
         .spacing(6)
         .align_y(iced::Alignment::Center);
@@ -1882,6 +3840,1781 @@ impl Notiz {
         .into()
     }
 
+    /// Full-window Agents area: a slim rail of agent avatars, a centered chat,
+    /// and an optional right config panel for the active agent.
+    fn agents_view(&self) -> Element<'_, Message> {
+        let mut layout = row![self.agents_rail(), self.chat_panel()]
+            .width(Fill)
+            .height(Fill);
+        // Slide the config panel in/out: render it while the animated width is
+        // meaningful, clipped to that width so it reveals smoothly.
+        if self.agent_config_width > 1.0
+            && self.chat_agent.is_some()
+            && let Some(editor) = &self.agent_editor
+        {
+            layout = layout.push(
+                container(self.agent_config_panel(editor))
+                    .width(self.agent_config_width)
+                    .height(Fill)
+                    .clip(true),
+            );
+        }
+        let base: Element<'_, Message> = layout.into();
+        if let Some(action) = &self.confirm {
+            let backdrop =
+                mouse_area(container(Space::new()).width(Fill).height(Fill).style(|_| {
+                    theme::panel(
+                        Color::from_rgba(0.0, 0.0, 0.0, 0.5),
+                        Color::TRANSPARENT,
+                        0.0,
+                    )
+                }))
+                .on_press(Message::ConfirmNo);
+            let dialog = container(self.confirm_dialog(action))
+                .width(Fill)
+                .height(Fill)
+                .center_x(Fill)
+                .center_y(Fill)
+                .padding(40);
+            return stack![base, backdrop, opaque(dialog)].into();
+        }
+        if let Some((id, x, y)) = self.agent_menu {
+            let backdrop = mouse_area(container(Space::new()).width(Fill).height(Fill))
+                .on_press(Message::CloseOverlay)
+                .on_right_press(Message::CloseOverlay);
+            let x = x.clamp(8.0, 1120.0);
+            let y = y.clamp(8.0, 720.0);
+            let overlay = pin(opaque(self.agent_context_menu(id))).x(x).y(y);
+            return stack![base, backdrop, overlay].into();
+        }
+        if let Some((id, x, y)) = self.routine_menu {
+            let backdrop = mouse_area(container(Space::new()).width(Fill).height(Fill))
+                .on_press(Message::CloseOverlay)
+                .on_right_press(Message::CloseOverlay);
+            let x = x.clamp(8.0, 1120.0);
+            let y = y.clamp(8.0, 720.0);
+            let overlay = pin(opaque(self.routine_context_menu(id))).x(x).y(y);
+            return stack![base, backdrop, overlay].into();
+        }
+        if self.settings_open {
+            let backdrop = mouse_area(container(Space::new()).width(Fill).height(Fill))
+                .on_press(Message::CloseSettings);
+            let sheet = container(self.settings_sheet())
+                .width(Fill)
+                .height(Fill)
+                .center_x(Fill)
+                .center_y(Fill)
+                .padding(40);
+            return stack![base, backdrop, opaque(sheet)].into();
+        }
+        if let Some(draft) = &self.new_agent {
+            let backdrop = mouse_area(container(Space::new()).width(Fill).height(Fill))
+                .on_press(Message::CancelNewAgent);
+            let sheet = container(self.new_agent_sheet(draft))
+                .width(Fill)
+                .height(Fill)
+                .center_x(Fill)
+                .center_y(Fill)
+                .padding(40);
+            stack![base, backdrop, opaque(sheet)].into()
+        } else {
+            base
+        }
+    }
+
+    /// Slim left rail: Notes/Agents toggle, add button, the lead agent shown
+    /// large with a star badge, and the rest as cards with a message preview.
+    fn agents_rail(&self) -> Element<'_, Message> {
+        let header = row![
+            self.view_toggle(),
+            Space::new().width(Fill),
+            self.soft_icon_button("\u{E081}", "New agent", Message::OpenNewAgent),
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center);
+
+        let mut body = column![].spacing(14);
+        if self.agent_config.agents.is_empty() {
+            body = body.push(
+                container(
+                    text("Create an agent to connect OpenRouter, Grok or a custom endpoint.")
+                        .size(11)
+                        .color(DIM),
+                )
+                .padding(12)
+                .width(Fill)
+                .style(|_| theme::panel(SURFACE, BORDER, 12.0)),
+            );
+        }
+
+        let primary_id = self.agent_config.primary().map(|a| a.id);
+
+        // Lead agent: large centered face with a star badge, like the reference.
+        if let Some(agent) = self.agent_config.primary() {
+            let accent = agent_color(&agent.color);
+            let selected = self.chat_agent == Some(agent.id);
+            let face = agent_face::face(agent_face::seed_from(&agent.icon), accent, 84.0);
+            let badge = container(
+                container(lucide_icon("\u{E33F}").size(11).color(on_accent(accent)))
+                    .width(24)
+                    .height(24)
+                    .center_x(24)
+                    .center_y(24)
+                    .style(move |_| theme::badge(accent)),
+            )
+            .width(92)
+            .height(92)
+            .align_x(iced::alignment::Horizontal::Right)
+            .align_y(iced::alignment::Vertical::Bottom);
+            let avatar = stack![
+                container(face)
+                    .width(92)
+                    .height(92)
+                    .center_x(92)
+                    .center_y(92),
+                badge
+            ];
+            let hero = button(
+                column![
+                    avatar,
+                    text(agent.name.clone()).size(15).color(TEXT),
+                    text("Lead agent").size(11).color(DIM),
+                ]
+                .spacing(5)
+                .width(Fill)
+                .align_x(iced::Alignment::Center),
+            )
+            .on_press(Message::SelectChatAgent(agent.id))
+            .padding([16, 12])
+            .width(Fill)
+            .style(move |_theme, status| theme::agent_card(accent, selected, status));
+            body = body.push(hero);
+        }
+
+        // Non-lead agents, grouped: each team shows as a collapsible "folder"
+        // of agents; agents without a team are listed flat below the teams.
+        let mut cards = column![].spacing(6);
+        for team in &self.agent_config.teams {
+            let members: Vec<&Agent> = self
+                .agent_config
+                .agents
+                .iter()
+                .filter(|agent| agent.team_id == Some(team.id) && Some(agent.id) != primary_id)
+                .collect();
+            if members.is_empty() {
+                continue;
+            }
+            let collapsed = self.collapsed_teams.contains(&team.id);
+            let chevron = if collapsed { "\u{E06F}" } else { "\u{E06D}" };
+            let folder_header = button(
+                row![
+                    lucide_icon(chevron).size(12).color(DIM),
+                    lucide_icon("\u{E1BE}").size(14).color(MUTED),
+                    text(team.name.clone()).size(12).color(TEXT).width(Fill),
+                    text(format!("{}", members.len())).size(11).color(DIM),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+            )
+            .on_press(Message::ToggleTeamFolder(team.id))
+            .padding([7, 8])
+            .width(Fill)
+            .style(theme::ghost_button);
+            cards = cards.push(folder_header);
+            if !collapsed {
+                // Members are indented under the folder header.
+                let mut nested = column![].spacing(6);
+                for agent in members {
+                    nested = nested.push(self.agent_rail_card(agent));
+                }
+                cards = cards.push(row![Space::new().width(14.0), nested]);
+            }
+        }
+        // Ungrouped agents (no team) after the folders.
+        for agent in &self.agent_config.agents {
+            if Some(agent.id) == primary_id || agent.team_id.is_some() {
+                continue;
+            }
+            cards = cards.push(self.agent_rail_card(agent));
+        }
+        body = body.push(cards);
+
+        // Footer: shared settings (sources, later teams) live at the bottom of
+        // the rail, mirroring the notes sidebar's vault footer.
+        let footer = button(
+            row![
+                lucide_icon("\u{E09D}").size(15).color(MUTED),
+                text("Settings").size(12).color(TEXT).width(Fill),
+            ]
+            .spacing(10)
+            .align_y(iced::Alignment::Center),
+        )
+        .on_press(Message::OpenSettings)
+        .padding([11, 10])
+        .width(Fill)
+        .style(theme::ghost_button);
+
+        container(
+            column![
+                header,
+                scrollable(body).height(Fill).style(theme::scrollbar),
+                footer
+            ]
+            .spacing(14)
+            .padding([12, 10]),
+        )
+        .width(self.sidebar_width)
+        .height(Fill)
+        .style(|_| theme::panel(SIDEBAR, Color::TRANSPARENT, 0.0))
+        .into()
+    }
+
+    /// A single non-lead agent card for the rail: face + name + preview line.
+    fn agent_rail_card(&self, agent: &Agent) -> Element<'_, Message> {
+        let selected = self.chat_agent == Some(agent.id);
+        let accent = agent_color(&agent.color);
+        let avatar = container(agent_face::face(
+            agent_face::seed_from(&agent.icon),
+            accent,
+            34.0,
+        ))
+        .width(34)
+        .height(34);
+        let preview = self.agent_preview(agent.id);
+        let mut titled =
+            column![
+                text(agent.name.clone())
+                    .size(13)
+                    .color(if selected { TEXT } else { MUTED }),
+            ]
+            .spacing(2)
+            .width(Fill)
+            .clip(true);
+        if !preview.is_empty() {
+            titled = titled.push(
+                text(preview)
+                    .size(11)
+                    .color(DIM)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            );
+        }
+        let card = button(
+            row![avatar, titled]
+                .spacing(10)
+                .align_y(iced::Alignment::Center),
+        )
+        .on_press(Message::SelectChatAgent(agent.id))
+        .padding([8, 10])
+        .width(Fill)
+        .clip(true)
+        .style(move |_theme, status| theme::agent_card(accent, selected, status));
+        mouse_area(card)
+            .on_right_press(Message::OpenAgentMenu(agent.id))
+            .into()
+    }
+
+    /// The centered conversation. Its only chrome is a clickable pill at the top
+    /// showing the active agent; clicking it opens the right config panel.
+    /// A compact badge in the chat top bar showing the accumulated token usage
+    /// for the loaded conversation. Sums the per-call `usage` the endpoint
+    /// reported (per-call only — there is no plan/pool quota available). Hover
+    /// for the input/output split.
+    fn session_usage_badge(&self) -> Element<'_, Message> {
+        let mut prompt = 0u64;
+        let mut completion = 0u64;
+        let mut cached = 0u64;
+        for message in &self.chat_messages {
+            if let Some(usage) = message.usage {
+                prompt += usage.prompt_tokens as u64;
+                completion += usage.completion_tokens as u64;
+                cached += usage.cached_tokens as u64;
+            }
+        }
+        let total = prompt + completion;
+        if total == 0 {
+            return Space::new().width(0).into();
+        }
+        let badge = container(
+            row![
+                lucide_icon("\u{E097}").size(12).color(DIM),
+                text(compact_count(total)).size(11).color(MUTED),
+            ]
+            .spacing(5)
+            .align_y(iced::Alignment::Center),
+        )
+        .padding([5, 9])
+        .style(|_| theme::panel(SURFACE, BORDER, 9.0));
+        let mut detail = format!(
+            "Session usage · {} tokens\n{} in / {} out",
+            total, prompt, completion
+        );
+        if cached > 0 {
+            detail.push_str(&format!("\n{cached} in cached (discounted)"));
+        }
+        tooltip(
+            badge,
+            container(text(detail).size(11).color(TEXT))
+                .padding([5, 9])
+                .style(|_| theme::panel(SURFACE, BORDER, 8.0)),
+            tooltip::Position::Bottom,
+        )
+        .gap(4)
+        .into()
+    }
+
+    fn chat_panel(&self) -> Element<'_, Message> {
+        let active = self.chat_agent.and_then(|id| self.agent_config.agent(id));
+        let pill: Element<'_, Message> = match active {
+            Some(agent) => {
+                let accent = agent_color(&agent.color);
+                button(
+                    row![
+                        container(agent_face::face(
+                            agent_face::seed_from(&agent.icon),
+                            accent,
+                            22.0,
+                        ))
+                        .width(22)
+                        .height(22),
+                        text(agent.name.clone()).size(13).color(TEXT),
+                        lucide_icon("\u{E06D}").size(12).color(DIM),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Alignment::Center),
+                )
+                .on_press(Message::ToggleAgentConfig)
+                .padding([7, 14])
+                .style(theme::soft_icon_button)
+                .into()
+            }
+            None => text("No agent selected").size(13).color(DIM).into(),
+        };
+        let top_bar = container(
+            row![
+                Space::new().width(Fill),
+                pill,
+                Space::new().width(Fill),
+                self.session_usage_badge(),
+                self.soft_icon_button(
+                    "\u{E18E}",
+                    "Clear conversation",
+                    Message::RequestConfirm(ConfirmAction::ClearChat {
+                        name: active.map(|a| a.name.clone()).unwrap_or_default(),
+                    }),
+                ),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+        )
+        .padding([12, 16])
+        .width(Fill);
+
+        let mut log = column![].spacing(14).width(Fill);
+        if self.chat_messages.is_empty() {
+            // Suggested actions, GrokBot-style: one tap fills a useful prompt.
+            let quick = |label: &'static str, prompt: &'static str| {
+                button(text(label).size(13).color(TEXT))
+                    .on_press(Message::ChatInputChanged(prompt.to_owned()))
+                    .padding([9, 14])
+                    .style(theme::ghost_button)
+            };
+            let actions = column![
+                quick(
+                    "Summarize my notes",
+                    "Summarize the key themes across my recent notes."
+                ),
+                quick(
+                    "Draft a daily note",
+                    "Help me draft today's daily note with sections for goals, log and ideas."
+                ),
+                quick("Brainstorm ideas", "Brainstorm ideas about "),
+            ]
+            .spacing(8)
+            .width(320.0);
+            log = log.push(
+                container(
+                    column![
+                        text("How can I help?").size(17).color(TEXT),
+                        text("Pick an action or just start typing.")
+                            .size(13)
+                            .color(DIM),
+                        actions,
+                    ]
+                    .spacing(14)
+                    .align_x(iced::Alignment::Center),
+                )
+                .center_x(Fill)
+                .padding(40),
+            );
+        }
+        // Render visible messages, inserting a centered date separator whenever
+        // the day changes (WhatsApp-style); each bubble carries its own time.
+        let mut last_day: Option<String> = None;
+        for (index, message) in self.chat_messages.iter().enumerate() {
+            // A handoff to a teammate renders as a centered, expandable chip
+            // (not the raw "[handoff …]" text, and not a user bubble).
+            if let Some(instruction) = handoff_instruction(message) {
+                log = log.push(self.handoff_chip(index, instruction));
+                continue;
+            }
+            // In the teammate's own chat, an inbound delegation renders as a
+            // small "called by <lead>" chip above the request bubble, so it is
+            // clear this turn came from another agent (not the user).
+            if let Some((caller, instruction)) = called_by(message) {
+                log = log.push(self.called_by_chip(&caller));
+                log = log.push(self.chat_bubble(&ChatMessage {
+                    role: ChatRole::User,
+                    content: instruction,
+                    at: message.at,
+                    usage: None,
+                }));
+                continue;
+            }
+            if is_internal_message(message) {
+                continue;
+            }
+            if let Some(at) = message.at {
+                let day = format_chat_day(at);
+                if last_day.as_deref() != Some(day.as_str()) {
+                    log = log.push(date_separator(day.clone()));
+                    last_day = Some(day);
+                }
+            }
+            log = log.push(self.chat_bubble(message));
+        }
+        if let Some(pending) = &self.pending_tool {
+            log = log.push(self.approval_card(pending));
+        }
+        if self.chat_sending {
+            log = log.push(self.thinking_bubble(active));
+        }
+        // Center the conversation column with a comfortable max width.
+        let centered_log = container(container(log).max_width(860.0).width(Fill))
+            .center_x(Fill)
+            .padding([8, 24]);
+
+        let can_send = active.is_some() && !self.chat_sending;
+        let mut input = text_input("Message the agent…", &self.chat_input)
+            .id(chat_input_id())
+            .on_input(Message::ChatInputChanged)
+            .padding([12, 18])
+            .size(15)
+            .style(theme::pill_input);
+        if can_send {
+            input = input.on_submit(Message::SendChat);
+        }
+        let mut send = button(lucide_icon("\u{E102}").size(15))
+            .padding([10, 14])
+            .style(theme::primary_button);
+        if can_send {
+            send = send.on_press(Message::SendChat);
+        }
+        let composer = container(
+            container(
+                row![input, send]
+                    .spacing(8)
+                    .align_y(iced::Alignment::Center),
+            )
+            .max_width(860.0)
+            .width(Fill),
+        )
+        .center_x(Fill)
+        .padding([10, 24]);
+
+        container(column![
+            top_bar,
+            scrollable(centered_log)
+                .id(chat_scroll_id())
+                .height(Fill)
+                .style(theme::scrollbar),
+            composer
+        ])
+        .width(Fill)
+        .height(Fill)
+        .style(|_| theme::panel(BACKGROUND, Color::TRANSPARENT, 0.0))
+        .into()
+    }
+
+    /// A small centered "called by <lead>" chip shown above an inbound
+    /// delegation in the teammate's own chat, with the caller's face.
+    fn called_by_chip(&self, caller: &str) -> Element<'_, Message> {
+        let agent = self
+            .agent_config
+            .agents
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(caller));
+        let mut chip = row![lucide_icon("\u{E134}").size(12).color(INDIGO)] // phone-call
+            .spacing(6)
+            .align_y(iced::Alignment::Center);
+        if let Some(a) = agent {
+            chip = chip.push(agent_face::face(
+                agent_face::seed_from(&a.icon),
+                agent_color(&a.color),
+                18.0,
+            ));
+        }
+        chip = chip.push(text(format!("called by {caller}")).size(11).color(MUTED));
+        container(
+            container(chip)
+                .padding([4, 10])
+                .style(|_| theme::panel(SURFACE, BORDER, 10.0)),
+        )
+        .center_x(Fill)
+        .into()
+    }
+
+    /// A centered, collapsible chip standing in for a delegation. Collapsed it
+    /// reads "Calling <teammate> · <short request>"; expanded it shows the full
+    /// request and the teammate's prose reply. `index` is the chat-log position,
+    /// the toggle key.
+    fn handoff_chip(&self, index: usize, handoff: (String, String)) -> Element<'_, Message> {
+        let (teammate_name, instruction) = handoff;
+        let expanded = self.expanded_handoffs.contains(&index);
+        let caret = if expanded { "\u{E13A}" } else { "\u{E13C}" }; // chevron down/right
+
+        let mut header = row![
+            lucide_icon("\u{E134}").size(13).color(INDIGO), // phone-call = agent calls agent
+            text(format!("Calling {teammate_name}"))
+                .size(12)
+                .color(TEXT),
+        ]
+        .spacing(7)
+        .align_y(iced::Alignment::Center);
+        if !expanded {
+            header = header.push(
+                text(format!("· {}", truncate_inline(&instruction, 48)))
+                    .size(12)
+                    .color(MUTED),
+            );
+        }
+        header = header.push(lucide_icon(caret).size(13).color(DIM));
+
+        let mut inner = column![
+            button(header)
+                .on_press(Message::ToggleHandoff(index))
+                .padding([6, 11])
+                .style(theme::ghost_button)
+        ]
+        .spacing(6);
+
+        if expanded {
+            // The teammate's reply is the next `[teammate reply]` message; it is
+            // always prose (tool-call turns are consumed by the delegation loop).
+            // Guard anyway: if it somehow parses as a tool call, show a note.
+            let reply = self
+                .chat_messages
+                .get(index + 1..)
+                .and_then(|rest| {
+                    rest.iter().find_map(|m| {
+                        m.content
+                            .trim_start()
+                            .strip_prefix("[teammate reply]")
+                            .map(|body| body.trim().to_owned())
+                    })
+                })
+                .map(|body| {
+                    if notiz_services::agents::parse_tool_call(&body).is_some() {
+                        "(the teammate used a tool; its answer is above)".to_owned()
+                    } else {
+                        body
+                    }
+                })
+                .unwrap_or_else(|| "Working…".to_owned());
+            inner = inner.push(
+                container(
+                    column![
+                        text("Request").size(10).color(DIM),
+                        text(instruction).size(13).color(TEXT),
+                        Space::new().height(4),
+                        text("Reply").size(10).color(DIM),
+                        text(reply).size(13).color(MUTED),
+                    ]
+                    .spacing(3),
+                )
+                .padding([8, 12])
+                .max_width(560.0)
+                .style(|_| theme::panel(SURFACE, BORDER, 10.0)),
+            );
+        }
+
+        container(
+            container(inner)
+                .padding(2)
+                .style(|_| theme::panel(SURFACE, BORDER, 12.0)),
+        )
+        .center_x(Fill)
+        .into()
+    }
+
+    fn chat_bubble(&self, message: &ChatMessage) -> Element<'_, Message> {
+        let user = message.role == ChatRole::User;
+        // A small HH:MM caption under each bubble, aligned to the bubble side.
+        let time_caption = message
+            .at
+            .map(|at| text(format_chat_time(at)).size(10).color(DIM));
+        if user {
+            // The user's own text: dark ink on the light peach bubble. Plain
+            // selectable text is enough (people rarely write markdown here).
+            let body = iced_selection::text(message.content.clone())
+                .size(15)
+                .line_height(1.5)
+                .style(move |_: &iced::Theme| iced_selection::text::Style {
+                    color: Some(BACKGROUND),
+                    selection: Color::from_rgba(0.10, 0.10, 0.14, 0.34),
+                });
+            let bubble = container(body)
+                .padding([11, 15])
+                .max_width(720.0)
+                .style(move |_| theme::panel(INDIGO, BORDER, 14.0));
+            let mut stack = column![bubble].spacing(3).align_x(iced::Alignment::End);
+            if let Some(caption) = time_caption {
+                stack = stack.push(caption);
+            }
+            return row![Space::new().width(Fill), stack].width(Fill).into();
+        }
+        // Agent replies are Markdown: render bold/links/lists/tables instead of
+        // showing the raw syntax. Reuses the note preview's selectable renderer.
+        // The renderer lays out with width(Fill), so the bubble must have a
+        // definite width (Fill capped by max_width) — otherwise Fill collapses
+        // to the minimum inside a shrink container and the reply looks narrow.
+        let document = selectable_preview::Document::parse(&message.content).view("");
+        let bubble = container(document.map(Message::MarkdownLinkClicked))
+            .padding([11, 15])
+            .width(Fill)
+            .max_width(740.0)
+            .style(move |_| theme::panel(SURFACE, BORDER, 14.0));
+        // Hover the bubble to see the token accounting for this turn, when the
+        // endpoint reported it (per-call only; no plan quota is available).
+        let bubble: Element<'_, Message> = match message.usage {
+            Some(usage) => tooltip(
+                bubble,
+                container(text(format_usage(&usage)).size(11).color(TEXT))
+                    .padding([5, 9])
+                    .style(|_| theme::panel(SURFACE, BORDER, 8.0)),
+                tooltip::Position::Top,
+            )
+            .gap(4)
+            .into(),
+            None => bubble.into(),
+        };
+        let mut stack = column![bubble]
+            .spacing(3)
+            .width(Fill)
+            .align_x(iced::Alignment::Start);
+        if let Some(caption) = time_caption {
+            stack = stack.push(caption);
+        }
+        stack.into()
+    }
+
+    /// A left-aligned bubble with the agent face and animated dots shown while
+    /// a reply is in flight (also reused for tool activity later).
+    fn thinking_bubble<'a>(&self, agent: Option<&'a Agent>) -> Element<'a, Message> {
+        // Three dots whose brightness pulses smoothly in a travelling wave,
+        // rather than snapping on/off — much calmer to watch. `chat_anim` ticks
+        // at ~120Hz; a full wave takes ~1.4s.
+        let phase = self.chat_anim as f32 * (std::f32::consts::TAU / 170.0);
+        let mut dots = row![].spacing(5).align_y(iced::Alignment::Center);
+        for i in 0..3 {
+            // Offset each dot a third of the wave so the glow travels left→right.
+            let wave = (phase - i as f32 * (std::f32::consts::TAU / 3.0)).sin();
+            // Map sine (-1..1) to a gentle brightness band (0.3..0.85).
+            let t = (wave + 1.0) / 2.0;
+            let alpha = 0.3 + 0.55 * t;
+            let color = Color { a: alpha, ..MUTED };
+            dots = dots.push(text("●").size(9).color(color));
+        }
+        let mut inner = row![].spacing(10).align_y(iced::Alignment::Center);
+        if let Some(agent) = agent {
+            inner = inner.push(container(agent_face::face(
+                agent_face::seed_from(&agent.icon),
+                agent_color(&agent.color),
+                22.0,
+            )));
+        }
+        inner = inner.push(dots);
+        if let Some(activity) = &self.chat_activity {
+            inner = inner.push(text(activity.clone()).size(12).color(MUTED));
+        }
+        let bubble = container(inner)
+            .padding([11, 15])
+            .style(move |_| theme::panel(SURFACE, BORDER, 14.0));
+        row![bubble, Space::new().width(Fill)].width(Fill).into()
+    }
+
+    /// An approval card for a pending write tool. Email sends get a rich "Mail"
+    /// layout (header + recipient + body); other tools fall back to a labeled
+    /// argument list. The real API call fires only when the user approves
+    /// (see [`Message::ApproveTool`]).
+    fn approval_card<'a>(&self, pending: &'a PendingTool) -> Element<'a, Message> {
+        let body: Element<'a, Message> = if pending.call.tool == "send_email" {
+            self.email_preview(pending)
+        } else if pending.call.tool == "schedule_routine" {
+            self.routine_preview(pending)
+        } else {
+            let title = match pending.call.tool.as_str() {
+                "create_event" => "Create calendar event",
+                "update_event" => "Update calendar event",
+                other => other,
+            };
+            let mut details = column![
+                row![
+                    lucide_icon("\u{E33D}").size(14).color(INDIGO),
+                    text(title).size(14).color(TEXT),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+                text(format!("via {}", pending.account_label))
+                    .size(11)
+                    .color(DIM),
+            ]
+            .spacing(6);
+            for (key, value) in &pending.call.args {
+                details = details.push(
+                    row![
+                        text(format!("{key}:")).size(12).color(MUTED).width(80.0),
+                        text(value.clone()).size(12).color(TEXT).width(Fill),
+                    ]
+                    .spacing(8),
+                );
+            }
+            details.into()
+        };
+        let send_label = if pending.call.tool == "send_email" {
+            "Send"
+        } else if pending.call.tool == "schedule_routine" {
+            "Save routine"
+        } else {
+            "Approve"
+        };
+        let buttons = row![
+            button(text(send_label).size(13))
+                .on_press(Message::ApproveTool)
+                .padding([8, 18])
+                .style(theme::primary_button),
+            button(text("Discard").size(13))
+                .on_press(Message::RejectTool)
+                .padding([8, 16])
+                .style(theme::ghost_button),
+        ]
+        .spacing(8);
+        let card = container(column![body, buttons].spacing(14))
+            .padding(18)
+            .max_width(560.0)
+            .style(move |_| theme::panel(SURFACE, INDIGO, 14.0));
+        row![card, Space::new().width(Fill)].width(Fill).into()
+    }
+
+    /// The email draft laid out like a mail client, shown before sending.
+    fn email_preview<'a>(&self, pending: &'a PendingTool) -> Element<'a, Message> {
+        let arg = |key: &str| pending.call.arg(key);
+        let divider = || {
+            container(Space::new().height(1.0).width(Fill)).style(|_| container::Style {
+                background: Some(Background::Color(BORDER)),
+                ..container::Style::default()
+            })
+        };
+        let header = row![
+            lucide_icon("\u{E33D}").size(15).color(MUTED),
+            text("Mail").size(13).color(TEXT),
+            text("· Draft reply").size(12).color(DIM),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+        let field = |label: &'static str, value: String| {
+            row![
+                text(label).size(12).color(DIM).width(44.0),
+                text(value).size(13).color(TEXT).width(Fill),
+            ]
+            .spacing(10)
+            .align_y(iced::Alignment::Center)
+        };
+        // The body is selectable so the user can copy it before sending.
+        let body = iced_selection::text(arg("body").to_owned())
+            .size(14)
+            .line_height(1.55)
+            .style(|_: &iced::Theme| iced_selection::text::Style {
+                color: Some(TEXT),
+                selection: Color::from_rgba(1.0, 0.78, 0.60, 0.42),
+            });
+        column![
+            header,
+            text(arg("subject").to_owned()).size(16).color(TEXT),
+            field("From", pending.account_label.clone()),
+            field("To", arg("to").to_owned()),
+            divider(),
+            body,
+        ]
+        .spacing(10)
+        .into()
+    }
+
+    /// Approval preview for a `schedule_routine` call: title, cadence, and the
+    /// prompt that will run automatically.
+    fn routine_preview<'a>(&self, pending: &'a PendingTool) -> Element<'a, Message> {
+        let title = {
+            let raw = pending.call.arg("title").trim();
+            if raw.is_empty() {
+                "Routine".to_owned()
+            } else {
+                raw.to_owned()
+            }
+        };
+        let every = pending
+            .call
+            .arg("every_minutes")
+            .trim()
+            .parse::<i64>()
+            .unwrap_or(1440)
+            .max(1);
+        let header = row![
+            lucide_icon("\u{E1E0}").size(15).color(INDIGO),
+            text("Schedule routine").size(14).color(TEXT),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+        let body = iced_selection::text(pending.call.arg("prompt").to_owned())
+            .size(13)
+            .line_height(1.5)
+            .style(|_: &iced::Theme| iced_selection::text::Style {
+                color: Some(TEXT),
+                selection: Color::from_rgba(1.0, 0.78, 0.60, 0.42),
+            });
+        column![
+            header,
+            text(title).size(16).color(TEXT),
+            text(format!("Runs {}", humanize_cadence(every)))
+                .size(12)
+                .color(DIM),
+            body,
+        ]
+        .spacing(8)
+        .into()
+    }
+
+    /// Right-hand config panel (connection + model) for the active agent,
+    /// mirroring the notes inspector width.
+    fn agent_config_panel<'a>(&'a self, editor: &'a AgentEditor) -> Element<'a, Message> {
+        let field = |label: &'static str, input: Element<'a, Message>| {
+            column![text(label).size(11).color(DIM), input].spacing(5)
+        };
+        let text_field = |value: &str, placeholder: &'static str, map: fn(String) -> AgentField| {
+            text_input(placeholder, value)
+                .on_input(move |value| Message::AgentEditorField(map(value)))
+                .padding(10)
+                .size(13)
+                .style(theme::input)
+        };
+
+        // Source picker: choose one of the shared providers managed in Settings.
+        let options: Vec<ProviderOption> = self
+            .agent_config
+            .providers
+            .iter()
+            .map(|p| ProviderOption {
+                id: p.id,
+                name: p.name.clone(),
+            })
+            .collect();
+        let selected_option = editor
+            .provider_id
+            .and_then(|id| options.iter().find(|o| o.id == id).cloned());
+        let source: Element<'a, Message> = if options.is_empty() {
+            button(text("Add a source in Settings").size(12))
+                .on_press(Message::OpenSettings)
+                .padding([8, 12])
+                .style(theme::ghost_button)
+                .into()
+        } else {
+            pick_list(options, selected_option, Message::AgentEditorSelectProvider)
+                .padding(10)
+                .text_size(13)
+                .style(theme::pick_list)
+                .into()
+        };
+
+        // Model picker: a searchable combo box fed by the fetched model list,
+        // with a typed fallback so custom model ids still work offline.
+        let selected_model = if editor.model.is_empty() {
+            None
+        } else {
+            Some(editor.model.clone())
+        };
+        let models: Element<'a, Message> = if editor.models.is_empty() {
+            let hint = if editor.loading_models {
+                "Loading models…"
+            } else {
+                "model id (e.g. gpt-4o-mini)"
+            };
+            text_field(&editor.model, hint, AgentField::Model).into()
+        } else {
+            combo_box(
+                &self.model_options,
+                "Search models…",
+                selected_model.as_ref(),
+                |model| Message::AgentEditorField(AgentField::Model(model)),
+            )
+            .on_input(|value| Message::AgentEditorField(AgentField::Model(value)))
+            .padding(10)
+            .size(13.0)
+            .into()
+        };
+
+        let header = row![
+            text("Agent settings").size(14).color(TEXT).width(Fill),
+            self.soft_icon_button("\u{E1B2}", "Close", Message::ToggleAgentConfig),
+        ]
+        .spacing(4)
+        .align_y(iced::Alignment::Center);
+
+        let mut actions = row![Space::new().width(Fill)].spacing(8);
+        if let Some(id) = editor.id {
+            let name = editor.name.clone();
+            actions = actions.push(
+                button(lucide_icon("\u{E18E}").size(14))
+                    .on_press(Message::RequestConfirm(ConfirmAction::DeleteAgent {
+                        id,
+                        name,
+                    }))
+                    .padding([9, 12])
+                    .style(theme::danger_button),
+            );
+        }
+        actions = actions.push(
+            button(text(if editor.dirty { "Save" } else { "Saved" }).size(13))
+                .on_press_maybe(editor.dirty.then_some(Message::SaveAgentEditor))
+                .padding([9, 18])
+                .style(theme::primary_button),
+        );
+
+        let model_row = row![
+            container(models).width(Fill),
+            self.soft_icon_button(
+                "\u{E145}",
+                if editor.loading_models {
+                    "Loading models…"
+                } else {
+                    "Refresh models"
+                },
+                Message::AgentEditorFetchModels,
+            ),
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center);
+
+        let role_editor = text_editor(&self.agent_role)
+            .placeholder(
+                "What does this agent do? e.g. a Rust pair-programmer who favors small diffs.",
+            )
+            .on_action(Message::AgentRoleAction)
+            .padding(10)
+            .size(13)
+            .height(120.0)
+            .style(theme::text_editor);
+
+        let mut body = column![
+            header,
+            field(
+                "Name",
+                text_field(&editor.name, "My assistant", AgentField::Name).into()
+            ),
+            field("Source", source),
+            field("Model", model_row.into()),
+            field("Function / role", role_editor.into()),
+            field(
+                "Memory",
+                column![
+                    text_field(
+                        &editor.memory,
+                        "Durable facts the agent should remember…",
+                        AgentField::Memory
+                    ),
+                    row![
+                        checkbox(editor.memory_enabled)
+                            .on_toggle(Message::AgentEditorToggleMemory)
+                            .size(16),
+                        text("Remember conversations in the hidden vault")
+                            .size(11)
+                            .color(MUTED),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Alignment::Center),
+                ]
+                .spacing(6)
+                .into(),
+            ),
+            field(
+                "Delegation",
+                row![
+                    checkbox(editor.can_delegate)
+                        .on_toggle(Message::AgentEditorToggleDelegate)
+                        .size(16),
+                    text("Let this agent delegate to teammates and fold their answers back")
+                        .size(11)
+                        .color(MUTED),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center)
+                .into(),
+            ),
+        ]
+        .spacing(13);
+
+        // Appearance: face style + accent color, editable per agent.
+        let mut faces = row![].spacing(8);
+        for seed in 0..agent_face::FACE_STYLES {
+            let value = seed.to_string();
+            let selected = agent_face::seed_from(&editor.icon) as usize == seed;
+            faces = faces.push(
+                button(
+                    container(agent_face::face(
+                        seed as u8,
+                        agent_color(&editor.color),
+                        40.0,
+                    ))
+                    .width(40)
+                    .height(40),
+                )
+                .on_press(Message::AgentEditorIcon(value))
+                .padding(5)
+                .style(move |_theme, _status| theme::segment_button(selected)),
+            );
+        }
+        let faces = scrollable(faces)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(5).scroller_width(5),
+            ))
+            .style(theme::scrollbar)
+            .width(Fill);
+        let mut colors = row![].spacing(8);
+        for hex in AGENT_COLORS {
+            let selected = editor.color == *hex;
+            let color = agent_color(hex);
+            colors = colors.push(
+                button(
+                    container(Space::new())
+                        .width(20)
+                        .height(20)
+                        .style(move |_| theme::swatch(color, selected)),
+                )
+                .on_press(Message::AgentEditorColor((*hex).to_owned()))
+                .padding(2)
+                .style(theme::transparent_button),
+            );
+        }
+        let face_field = field("Face", faces.into());
+        let color_field = field("Color", colors.into());
+
+        // Team assignment: a dropdown over the teams managed in Settings, plus a
+        // shortcut to open team management. The "lead" concept now lives in the
+        // team, not on individual agents.
+        let team_options: Vec<TeamOption> = std::iter::once(TeamOption {
+            id: None,
+            name: "No team".to_owned(),
+        })
+        .chain(self.agent_config.teams.iter().map(|t| TeamOption {
+            id: Some(t.id),
+            name: t.name.clone(),
+        }))
+        .collect();
+        let selected_team = team_options
+            .iter()
+            .find(|o| o.id == editor.team_id)
+            .cloned();
+        let team_picker = pick_list(team_options, selected_team, |option: TeamOption| {
+            Message::AgentEditorTeam(option.id)
+        })
+        .padding(10)
+        .text_size(13)
+        .style(theme::pick_list);
+        let team_row = row![
+            container(team_picker).width(Fill),
+            button(text("Manage").size(12))
+                .on_press(Message::SettingsTab(SettingsTab::Teams))
+                .padding([9, 12])
+                .style(theme::ghost_button),
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center);
+        let team_field = field("Team", team_row.into());
+
+        // Per-agent plugin access: only plugins that are enabled + connected
+        // globally can be granted here. A link jumps to the Plugins settings.
+        let ready = self.agent_config.ready_plugins();
+        let plugins_body: Element<'a, Message> = if ready.is_empty() {
+            button(
+                text("No plugins connected — open Plugins settings")
+                    .size(12)
+                    .color(MUTED),
+            )
+            .on_press(Message::SettingsTab(SettingsTab::Plugins))
+            .padding([6, 8])
+            .style(theme::ghost_button)
+            .into()
+        } else {
+            // Click a tile (big icon + name) to grant/revoke — no checkbox.
+            let mut tiles = row![].spacing(8);
+            for id in &ready {
+                if let Some(spec) = plugins::spec(id) {
+                    let granted = editor.enabled_plugins.iter().any(|existing| existing == id);
+                    let pid = id.clone();
+                    let accent = if granted { plugin_brand(id) } else { MUTED };
+                    let tile = column![
+                        plugin_glyph(id, 26.0, accent),
+                        text(spec.name)
+                            .size(11)
+                            .color(if granted { TEXT } else { MUTED }),
+                    ]
+                    .spacing(6)
+                    .align_x(iced::Alignment::Center);
+                    tiles = tiles.push(
+                        button(container(tile).center_x(Fill).padding([10, 8]))
+                            .width(96.0)
+                            .on_press(Message::ToggleAgentPlugin(pid, !granted))
+                            .style(move |theme, status| plugin_tile_button(theme, status, granted)),
+                    );
+                }
+            }
+            tiles.into()
+        };
+        let plugins_field = field("Plugins", plugins_body);
+
+        // Scheduled routines: the agent creates these (with your approval); you
+        // can pause or delete them here. Each runs its saved prompt on a timer.
+        let routines_field: Option<Element<'a, Message>> = editor.id.map(|agent_id| {
+            let routines = self.agent_config.routines_for(agent_id);
+            let routines_body: Element<'a, Message> = if routines.is_empty() {
+                text("No routines yet — ask this agent to schedule one.")
+                    .size(12)
+                    .color(DIM)
+                    .into()
+            } else {
+                let mut list = column![].spacing(8);
+                for routine in routines {
+                    let id = routine.id;
+                    let enabled = routine.enabled;
+                    let info = column![
+                        text(routine.title.clone()).size(13).color(if enabled {
+                            TEXT
+                        } else {
+                            MUTED
+                        }),
+                        text(humanize_cadence(routine.every_minutes))
+                            .size(11)
+                            .color(DIM),
+                    ]
+                    .spacing(2)
+                    .width(Fill);
+                    // A real on/off switch reads far better than the old glyph.
+                    let switch = toggler(enabled)
+                        .on_toggle(move |_| Message::ToggleRoutine(id))
+                        .size(18);
+                    // Pause/Edit/Delete live in the right-click menu now.
+                    let row = container(
+                        row![info, switch]
+                            .spacing(10)
+                            .align_y(iced::Alignment::Center),
+                    )
+                    .padding([8, 10])
+                    .style(|_| theme::panel(SURFACE, BORDER, 10.0));
+                    list = list.push(mouse_area(row).on_right_press(Message::OpenRoutineMenu(id)));
+                }
+                list.into()
+            };
+            field("Routines", routines_body).into()
+        });
+
+        // Section order: identity/behaviour first, then memory + routines (the
+        // "brain"), then team, then appearance (faces/color) last.
+        if let Some(routines_field) = routines_field {
+            body = body.push(routines_field);
+        }
+        body = body.push(plugins_field);
+        body = body.push(team_field);
+        body = body.push(face_field);
+        body = body.push(color_field);
+
+        if let Some(error) = &editor.error {
+            body = body.push(text(error.clone()).size(11).color(DANGER));
+        }
+
+        container(
+            column![
+                scrollable(body).height(Fill).style(theme::scrollbar),
+                actions
+            ]
+            .spacing(12)
+            .padding([14, 14]),
+        )
+        .width(INSPECTOR_WIDTH)
+        .height(Fill)
+        .style(|_| theme::panel(SIDEBAR, BORDER, 0.0))
+        .into()
+    }
+
+    /// Settings → Teams: create teams, order them, pick a lead, and see members.
+    /// Agents are assigned to a team from the agent's own settings panel.
+    fn teams_settings(&self) -> Element<'_, Message> {
+        let intro = text(
+            "Teams group your agents. A team's lead can delegate to its \
+             teammates. Reorder with the arrows; assign an agent to a team from \
+             that agent's settings.",
+        )
+        .size(12)
+        .color(MUTED);
+
+        let creator = row![
+            text_input("New team name", &self.team_name_input)
+                .on_input(Message::TeamNameInput)
+                .on_submit(Message::CreateTeam)
+                .padding(10)
+                .size(13)
+                .style(theme::input),
+            button(text("Add team").size(13))
+                .on_press(Message::CreateTeam)
+                .padding([9, 16])
+                .style(theme::primary_button),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+
+        let arrow = |icon: &'static str, msg: Option<Message>| {
+            let mut b = button(container(lucide_icon(icon).size(14)).center(Fill))
+                .width(32)
+                .height(32)
+                .padding(0)
+                .style(theme::soft_icon_button);
+            if let Some(msg) = msg {
+                b = b.on_press(msg);
+            }
+            b
+        };
+
+        let mut list = column![].spacing(10);
+        if self.agent_config.teams.is_empty() {
+            list = list.push(text("No teams yet.").size(12).color(DIM));
+        }
+        let team_count = self.agent_config.teams.len();
+        for (index, team) in self.agent_config.teams.iter().enumerate() {
+            let members = self.agent_config.team_members(team.id);
+            let lead_options: Vec<AgentOption> = members
+                .iter()
+                .map(|a| AgentOption {
+                    id: a.id,
+                    name: a.name.clone(),
+                })
+                .collect();
+            let selected_lead = team
+                .lead
+                .and_then(|id| lead_options.iter().find(|o| o.id == id).cloned());
+            let team_id = team.id;
+            let lead_picker: Element<'_, Message> = if lead_options.is_empty() {
+                text("Add members from an agent's settings")
+                    .size(11)
+                    .color(DIM)
+                    .into()
+            } else {
+                pick_list(lead_options, selected_lead, move |option: AgentOption| {
+                    Message::SetTeamLead(team_id, Some(option.id))
+                })
+                .placeholder("Pick a lead")
+                .padding(8)
+                .text_size(12)
+                .style(theme::pick_list)
+                .into()
+            };
+
+            let member_names = if members.is_empty() {
+                "No members".to_owned()
+            } else {
+                members
+                    .iter()
+                    .map(|a| a.name.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+
+            let up = arrow(
+                "\u{E0A2}",
+                (index > 0).then_some(Message::MoveTeam(team_id, true)),
+            );
+            let down = arrow(
+                "\u{E09B}",
+                (index + 1 < team_count).then_some(Message::MoveTeam(team_id, false)),
+            );
+
+            list = list.push(
+                container(
+                    column![
+                        row![
+                            text_input("Team name", &team.name)
+                                .on_input(move |value| Message::RenameTeam(team_id, value))
+                                .padding(8)
+                                .size(13)
+                                .style(theme::input),
+                            up,
+                            down,
+                            self.soft_icon_button(
+                                "\u{E18E}",
+                                "Delete team",
+                                Message::DeleteTeam(team_id)
+                            ),
+                        ]
+                        .spacing(6)
+                        .align_y(iced::Alignment::Center),
+                        row![text("Lead").size(11).color(DIM).width(60), lead_picker]
+                            .spacing(8)
+                            .align_y(iced::Alignment::Center),
+                        text(format!("Members: {member_names}"))
+                            .size(11)
+                            .color(MUTED),
+                    ]
+                    .spacing(8),
+                )
+                .padding(12)
+                .style(|_| theme::panel(SURFACE, BORDER, 12.0)),
+            );
+        }
+
+        column![intro, creator, list].spacing(14).into()
+    }
+
+    /// Settings sheet: manage shared sources (providers). Each source is an
+    /// OpenAI-compatible endpoint with a base URL and an API key (from an env
+    /// var like `OPENAI_API_KEY`, or pasted inline). Agents then pick a source.
+    fn settings_sheet<'a>(&'a self) -> Element<'a, Message> {
+        let header = row![
+            lucide_icon("\u{E09D}").size(16).color(TEXT),
+            text("Settings").size(15).color(TEXT).width(Fill),
+            self.soft_icon_button("\u{E1B2}", "Close", Message::CloseSettings),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+
+        let tab = |label: &'static str, which: SettingsTab| {
+            let active = self.settings_tab == which;
+            button(text(label).size(12))
+                .on_press(Message::SettingsTab(which))
+                .padding([7, 14])
+                .style(move |_theme, _status| theme::segment_button(active))
+        };
+        let tabs = row![
+            tab("Sources", SettingsTab::Sources),
+            tab("Plugins", SettingsTab::Plugins),
+            tab("Teams", SettingsTab::Teams),
+        ]
+        .spacing(6);
+
+        let mut body = column![header, tabs].spacing(14);
+
+        if self.settings_tab == SettingsTab::Plugins {
+            body = body.push(self.plugins_settings());
+            return container(scrollable(body).height(Fill).style(theme::scrollbar))
+                .width(SETTINGS_WIDTH)
+                .height(SETTINGS_HEIGHT)
+                .padding(18)
+                .style(|_| theme::panel(SIDEBAR, BORDER, 16.0))
+                .into();
+        }
+
+        if self.settings_tab == SettingsTab::Teams {
+            body = body.push(self.teams_settings());
+            return container(scrollable(body).height(Fill).style(theme::scrollbar))
+                .width(SETTINGS_WIDTH)
+                .height(SETTINGS_HEIGHT)
+                .padding(18)
+                .style(|_| theme::panel(SIDEBAR, BORDER, 16.0))
+                .into();
+        }
+
+        let intro = text(
+            "A source is a connection to an OpenAI-compatible endpoint \
+             (OpenRouter, Grok, the Driva gateway, a local server). Agents pick \
+             a source and a model.",
+        )
+        .size(12)
+        .color(MUTED);
+
+        let mut list = column![].spacing(8);
+        if self.agent_config.providers.is_empty() {
+            list = list.push(text("No sources yet.").size(12).color(DIM));
+        }
+        for provider in &self.agent_config.providers {
+            let key_label = match &provider.credential {
+                Credential::Env { var } => format!("env: {var}"),
+                Credential::Inline { .. } => "inline key".to_owned(),
+                Credential::None => "no key".to_owned(),
+            };
+            list = list.push(
+                container(
+                    row![
+                        column![
+                            text(provider.name.clone()).size(13).color(TEXT),
+                            text(provider.base_url.clone()).size(11).color(DIM),
+                            text(key_label).size(10).color(DIM),
+                        ]
+                        .spacing(2)
+                        .width(Fill),
+                        self.soft_icon_button(
+                            "\u{E1C6}",
+                            "Edit source",
+                            Message::EditSource(provider.id)
+                        ),
+                        self.soft_icon_button(
+                            "\u{E18E}",
+                            "Delete source",
+                            Message::DeleteSource(provider.id)
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Alignment::Center),
+                )
+                .padding(12)
+                .width(Fill)
+                .style(|_| theme::panel(SURFACE, BORDER, 10.0)),
+            );
+        }
+
+        let mut body = body.push(intro).push(list);
+
+        if let Some(editor) = &self.source_editor {
+            let field = |label: &'static str, input: Element<'a, Message>| {
+                column![text(label).size(11).color(DIM), input].spacing(5)
+            };
+            let text_field =
+                |value: &str, placeholder: &'static str, map: fn(String) -> SourceField| {
+                    text_input(placeholder, value)
+                        .on_input(move |value| Message::SourceField(map(value)))
+                        .padding(10)
+                        .size(13)
+                        .style(theme::input)
+                };
+            let credential: Element<'_, Message> = if editor.use_env {
+                text_field(&editor.key_var, "OPENAI_API_KEY", SourceField::KeyVar).into()
+            } else {
+                text_input("Paste API key", &editor.inline_key)
+                    .on_input(|value| Message::SourceField(SourceField::InlineKey(value)))
+                    .secure(true)
+                    .padding(10)
+                    .size(13)
+                    .style(theme::input)
+                    .into()
+            };
+            let env_toggle = row![
+                checkbox(editor.use_env)
+                    .on_toggle(Message::SourceToggleEnv)
+                    .size(16),
+                text("Key from environment variable").size(12).color(MUTED),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center);
+            let form = column![
+                text(if editor.id.is_some() {
+                    "Edit source"
+                } else {
+                    "New source"
+                })
+                .size(13)
+                .color(TEXT),
+                field(
+                    "Name",
+                    text_field(&editor.name, "OpenRouter", SourceField::Name).into()
+                ),
+                field(
+                    "Base URL",
+                    text_field(
+                        &editor.base_url,
+                        "https://openrouter.ai/api/v1",
+                        SourceField::BaseUrl
+                    )
+                    .into(),
+                ),
+                env_toggle,
+                field("API key", credential),
+                row![
+                    Space::new().width(Fill),
+                    button(text("Cancel").size(12))
+                        .on_press(Message::CancelSource)
+                        .padding([8, 14])
+                        .style(theme::ghost_button),
+                    button(text("Save source").size(12))
+                        .on_press(Message::SaveSource)
+                        .padding([8, 16])
+                        .style(theme::primary_button),
+                ]
+                .spacing(8),
+            ]
+            .spacing(12);
+            body = body.push(
+                container(form)
+                    .padding(14)
+                    .width(Fill)
+                    .style(|_| theme::panel(BACKGROUND, BORDER, 12.0)),
+            );
+        } else {
+            body = body.push(
+                button(
+                    row![
+                        lucide_icon("\u{E081}").size(13),
+                        text("Add source").size(12)
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center),
+                )
+                .on_press(Message::NewSource)
+                .padding([9, 14])
+                .style(theme::ghost_button),
+            );
+        }
+
+        container(scrollable(body).height(Fill).style(theme::scrollbar))
+            .width(SETTINGS_WIDTH)
+            .height(SETTINGS_HEIGHT)
+            .padding(18)
+            .style(|_| theme::panel(SIDEBAR, BORDER, 16.0))
+            .into()
+    }
+
+    /// The Plugins tab of Settings: enable integrations and paste their OAuth
+    /// client credentials. Execution/sign-in arrives in later phases; this is
+    /// the activation + credential surface.
+    fn plugins_settings(&self) -> Element<'_, Message> {
+        let intro = text(
+            "Plugins give an agent new abilities (read email, see your calendar). \
+             Enable one, paste its OAuth client from Google Cloud, then connect. \
+             Grant it to specific agents in each agent's settings.",
+        )
+        .size(12)
+        .color(MUTED);
+
+        let mut list = column![].spacing(10);
+        for spec in plugins::builtin() {
+            let state = self
+                .agent_config
+                .plugin(&spec.id)
+                .cloned()
+                .unwrap_or_else(|| notiz_services::plugins::PluginState::new(&spec.id));
+            let id = spec.id.clone();
+            let enabled = state.enabled;
+
+            let head = row![
+                plugin_glyph(&spec.id, 18.0, INDIGO),
+                column![
+                    text(spec.name.clone()).size(13).color(TEXT),
+                    text(spec.description.clone()).size(11).color(DIM),
+                ]
+                .spacing(2)
+                .width(Fill),
+                checkbox(enabled)
+                    .on_toggle({
+                        let id = id.clone();
+                        move |on| Message::TogglePlugin(id.clone(), on)
+                    })
+                    .size(18),
+            ]
+            .spacing(10)
+            .align_y(iced::Alignment::Center);
+
+            let mut card = column![head].spacing(10);
+
+            if enabled && spec.needs_oauth() {
+                let id_input = text_input("OAuth client id", &state.client_id)
+                    .on_input({
+                        let id = id.clone();
+                        move |value| Message::PluginClientId(id.clone(), value)
+                    })
+                    .padding(9)
+                    .size(12)
+                    .style(theme::input);
+                let secret_input = text_input("OAuth client secret", &state.client_secret)
+                    .on_input({
+                        let id = id.clone();
+                        move |value| Message::PluginClientSecret(id.clone(), value)
+                    })
+                    .secure(true)
+                    .padding(9)
+                    .size(12)
+                    .style(theme::input);
+
+                // Connected accounts (personal, work, …), each removable.
+                let mut accounts = column![].spacing(6);
+                for account in &state.accounts {
+                    let pid = id.clone();
+                    let aid = account.id;
+                    accounts = accounts.push(
+                        row![
+                            lucide_icon("\u{E124}").size(12).color(SUCCESS),
+                            text(account.label.clone()).size(12).color(TEXT).width(Fill),
+                            button(text("Disconnect").size(11))
+                                .on_press(Message::DisconnectPlugin(pid, aid))
+                                .padding([5, 10])
+                                .style(theme::ghost_button),
+                        ]
+                        .spacing(8)
+                        .align_y(iced::Alignment::Center),
+                    );
+                }
+
+                let connecting = self.connecting_plugin.as_deref() == Some(id.as_str());
+                let connect_label = if connecting {
+                    "Waiting for browser…"
+                } else if state.is_connected() {
+                    "Connect another account"
+                } else {
+                    "Connect account"
+                };
+                let mut connect_button = button(
+                    row![
+                        lucide_icon("\u{E081}").size(12),
+                        text(connect_label).size(12)
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center),
+                )
+                .padding([7, 14])
+                .style(theme::primary_button);
+                if !connecting && state.has_client() {
+                    connect_button = connect_button.on_press(Message::ConnectPlugin(id.clone()));
+                }
+                let connect = row![
+                    text(format!("Scopes: {}", spec.scopes().join(", ")))
+                        .size(10)
+                        .color(DIM)
+                        .width(Fill),
+                    connect_button,
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center);
+
+                card = card.push(id_input).push(secret_input);
+                if state.is_connected() {
+                    card = card.push(accounts);
+                }
+                card = card.push(connect);
+            }
+
+            list = list.push(
+                container(card)
+                    .padding(14)
+                    .width(Fill)
+                    .style(|_| theme::panel(SURFACE, BORDER, 12.0)),
+            );
+        }
+
+        column![intro, list].spacing(14).into()
+    }
+
+    /// Quick create sheet: icon, name and color only.
+    fn new_agent_sheet<'a>(&'a self, draft: &'a NewAgentDraft) -> Element<'a, Message> {
+        let preview = container(agent_face::face(
+            agent_face::seed_from(&draft.icon),
+            agent_color(&draft.color),
+            54.0,
+        ))
+        .width(58)
+        .height(58)
+        .center_x(58)
+        .center_y(58)
+        .style(|_| theme::panel(SURFACE, BORDER, 14.0));
+
+        let mut icons = row![].spacing(8);
+        for seed in 0..agent_face::FACE_STYLES {
+            let value = seed.to_string();
+            let selected = agent_face::seed_from(&draft.icon) as usize == seed;
+            icons = icons.push(
+                button(
+                    container(agent_face::face(
+                        seed as u8,
+                        agent_color(&draft.color),
+                        40.0,
+                    ))
+                    .width(40)
+                    .height(40),
+                )
+                .on_press(Message::NewAgentIcon(value))
+                .padding(5)
+                .style(move |_theme, _status| theme::segment_button(selected)),
+            );
+        }
+        let icons = scrollable(icons)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(5).scroller_width(5),
+            ))
+            .style(theme::scrollbar)
+            .width(Fill);
+
+        let mut colors = row![].spacing(8);
+        for hex in AGENT_COLORS {
+            let selected = draft.color == *hex;
+            let color = agent_color(hex);
+            colors = colors.push(
+                button(
+                    container(Space::new())
+                        .width(22)
+                        .height(22)
+                        .style(move |_| theme::swatch(color, selected)),
+                )
+                .on_press(Message::NewAgentColor((*hex).to_owned()))
+                .padding(2)
+                .style(theme::transparent_button),
+            );
+        }
+
+        let team_options: Vec<TeamOption> = std::iter::once(TeamOption {
+            id: None,
+            name: "No team".to_owned(),
+        })
+        .chain(self.agent_config.teams.iter().map(|t| TeamOption {
+            id: Some(t.id),
+            name: t.name.clone(),
+        }))
+        .collect();
+        let selected_team = team_options.iter().find(|o| o.id == draft.team_id).cloned();
+        let team_picker = pick_list(team_options, selected_team, |option: TeamOption| {
+            Message::NewAgentTeam(option.id)
+        })
+        .padding(10)
+        .text_size(13)
+        .style(theme::pick_list);
+
+        let body = column![
+            text("New agent").size(16).color(TEXT),
+            row![
+                preview,
+                text_input("Agent name", &draft.name)
+                    .on_input(Message::NewAgentName)
+                    .on_submit(Message::CreateAgent)
+                    .padding(10)
+                    .size(14)
+                    .style(theme::input)
+            ]
+            .spacing(14)
+            .align_y(iced::Alignment::Center),
+            column![text("Icon").size(11).color(DIM), icons].spacing(6),
+            column![text("Color").size(11).color(DIM), colors].spacing(6),
+            column![text("Team").size(11).color(DIM), team_picker].spacing(6),
+            row![
+                Space::new().width(Fill),
+                button(text("Cancel").size(13))
+                    .on_press(Message::CancelNewAgent)
+                    .padding([9, 14])
+                    .style(theme::ghost_button),
+                button(text("Create").size(13))
+                    .on_press(Message::CreateAgent)
+                    .padding([9, 18])
+                    .style(theme::primary_button),
+            ]
+            .spacing(8),
+        ]
+        .spacing(16);
+
+        container(body)
+            .width(420.0)
+            .padding(22)
+            .style(|_| theme::panel(SIDEBAR, BORDER, 16.0))
+            .into()
+    }
+
     fn rail_button<'a>(
         &self,
         icon: &'static str,
@@ -1899,6 +5632,47 @@ impl Notiz {
             tooltip::Position::Right,
         )
         .into()
+    }
+
+    /// Segmented Notes/Agents switch shown at the top of the sidebar.
+    fn view_toggle(&self) -> Element<'_, Message> {
+        let notes = {
+            let active = self.app_view == AppView::Notes;
+            button(
+                row![lucide_icon("\u{E0CC}").size(13), text("Notes").size(12)]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center),
+            )
+            .on_press(Message::SetAppView(AppView::Notes))
+            .padding([5, 10])
+            .style(move |_theme, _status| theme::segment_button(active))
+        };
+        let active = self.app_view == AppView::Agents;
+        // The Agents tab wears the lead agent's face, so the toggle reflects who
+        // is in charge.
+        let agents_icon: Element<'_, Message> = match self.agent_config.primary() {
+            Some(agent) => container(agent_face::face(
+                agent_face::seed_from(&agent.icon),
+                agent_color(&agent.color),
+                16.0,
+            ))
+            .width(16)
+            .height(16)
+            .into(),
+            None => lucide_icon("\u{E125}").size(13).into(),
+        };
+        let agents = button(
+            row![agents_icon, text("Agents").size(12)]
+                .spacing(6)
+                .align_y(iced::Alignment::Center),
+        )
+        .on_press(Message::SetAppView(AppView::Agents))
+        .padding([5, 10])
+        .style(move |_theme, _status| theme::segment_button(active));
+        container(row![agents, notes].spacing(3))
+            .padding(3)
+            .style(|_| theme::panel(SURFACE, Color::TRANSPARENT, 10.0))
+            .into()
     }
 
     fn icon_button<'a>(
@@ -1935,6 +5709,28 @@ impl Notiz {
                 .height(32)
                 .padding(0)
                 .style(theme::soft_icon_button),
+            text(label).size(11),
+            tooltip::Position::Bottom,
+        )
+        .into()
+    }
+
+    /// Like [`soft_icon_button`] but without the surrounding filled bubble —
+    /// just the glyph on a transparent, borderless button. Used for the
+    /// collapse-panel control so it reads as secondary next to the filled ones.
+    fn bare_icon_button<'a>(
+        &self,
+        icon: &'static str,
+        label: &'a str,
+        action: Message,
+    ) -> Element<'a, Message> {
+        tooltip(
+            button(container(lucide_icon(icon).size(15)).center(Fill))
+                .on_press(action)
+                .width(32)
+                .height(32)
+                .padding(0)
+                .style(theme::ghost_icon_button),
             text(label).size(11),
             tooltip::Position::Bottom,
         )
@@ -2229,7 +6025,7 @@ impl Notiz {
         // The whole free area of the tree is the Root drop zone: it lights up
         // whenever a drag is in progress and the cursor is not over a row.
         let root_active = self.tree_drag.is_some() && self.tree_drop_target.is_none();
-        let tree_body = container(scrollable(list).height(Fill))
+        let tree_body = container(scrollable(list).height(Fill).style(theme::scrollbar))
             .height(Fill)
             .padding(2)
             .style(move |_| {
@@ -2482,7 +6278,7 @@ impl Notiz {
                 ]
                 .spacing(2)
                 .align_y(iced::Alignment::Center),
-                scrollable(body).height(Fill),
+                scrollable(body).height(Fill).style(theme::scrollbar),
             ]
             .spacing(14)
             .padding([12, 10]),
@@ -2572,7 +6368,8 @@ impl Notiz {
                     .width(Fill)
                     .align_x(iced::Alignment::Center)
             )
-            .height(Fill),
+            .height(Fill)
+            .style(theme::scrollbar),
             container(self.status_bar()).padding([8, 16]).width(Fill),
         ]
         .height(Fill)
@@ -2826,7 +6623,7 @@ impl Notiz {
                         .padding([8, 10])
                         .style(theme::primary_button),
                     text("RELATIONS").size(10).color(DIM),
-                    scrollable(links).height(Fill),
+                    scrollable(links).height(Fill).style(theme::scrollbar),
                     text("→ links to · ← linked from").size(10).color(DIM),
                 ]
                 .spacing(14)
@@ -3204,12 +7001,150 @@ impl Notiz {
         )
         .id(preview_scroll_id())
         .on_scroll(|viewport| Message::PreviewScrolled(viewport.relative_offset().y))
-        .height(Fill);
+        .height(Fill)
+        .style(theme::scrollbar);
         container(preview)
             .width(Fill)
             .height(Fill)
             .style(|_| theme::panel(BACKGROUND, Color::TRANSPARENT, 0.0))
             .into()
+    }
+
+    /// Right-click menu for an agent card: edit (opens the config sidebar) or
+    /// delete (with confirmation).
+    fn agent_context_menu(&self, id: Uuid) -> Element<'_, Message> {
+        let name = self
+            .agent_config
+            .agent(id)
+            .map(|agent| agent.name.clone())
+            .unwrap_or_default();
+        let menu_row = |icon: &'static str, label: &'static str, message: Message| {
+            button(
+                row![
+                    lucide_icon(icon).size(15).color(MUTED),
+                    text(label).size(13).color(TEXT),
+                ]
+                .spacing(10)
+                .align_y(iced::Alignment::Center),
+            )
+            .on_press(message)
+            .width(Fill)
+            .padding([8, 10])
+            .style(theme::ghost_button)
+        };
+        container(
+            column![
+                menu_row("\u{E1F9}", "Edit agent", Message::OpenAgentEditor(id)),
+                menu_row(
+                    "\u{E18E}",
+                    "Delete agent",
+                    Message::RequestConfirm(ConfirmAction::DeleteAgent {
+                        id,
+                        name: name.clone(),
+                    }),
+                )
+                .style(theme::danger_button),
+            ]
+            .spacing(3)
+            .padding(8),
+        )
+        .width(190)
+        .style(|_| theme::panel(SURFACE, BORDER, 10.0))
+        .into()
+    }
+
+    /// A clean, centered confirmation dialog for a destructive action.
+    fn confirm_dialog(&self, action: &ConfirmAction) -> Element<'_, Message> {
+        let (title, body, confirm_label) = match action {
+            ConfirmAction::DeleteAgent { name, .. } => (
+                "Delete agent",
+                format!(
+                    "Delete \u{201c}{name}\u{201d} and its conversation? This can't be undone."
+                ),
+                "Delete",
+            ),
+            ConfirmAction::ClearChat { name } => (
+                "Clear conversation",
+                if name.is_empty() {
+                    "Clear this conversation? This can't be undone.".to_owned()
+                } else {
+                    format!(
+                        "Clear the conversation with \u{201c}{name}\u{201d}? This can't be undone."
+                    )
+                },
+                "Clear",
+            ),
+        };
+        let buttons = row![
+            Space::new().width(Fill),
+            button(text("Cancel").size(13).color(TEXT))
+                .on_press(Message::ConfirmNo)
+                .padding([9, 16])
+                .style(theme::ghost_button),
+            button(text(confirm_label).size(13))
+                .on_press(Message::ConfirmYes)
+                .padding([9, 16])
+                .style(theme::danger_button),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+        container(
+            column![
+                text(title).size(16).color(TEXT),
+                text(body).size(13).color(MUTED),
+                Space::new().height(6),
+                buttons,
+            ]
+            .spacing(10),
+        )
+        .width(380)
+        .padding(20)
+        .style(|_| theme::panel(SURFACE, BORDER, 14.0))
+        .into()
+    }
+
+    /// Right-click menu for a routine: pause/resume, edit (into composer),
+    /// delete. The pencil (edit) drops the prompt into the chat input so the
+    /// user can ask the agent to change the routine.
+    fn routine_context_menu(&self, id: Uuid) -> Element<'_, Message> {
+        let enabled = self
+            .agent_config
+            .routines
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.enabled)
+            .unwrap_or(true);
+        let menu_row = |icon: &'static str, label: &'static str, message: Message| {
+            button(
+                row![
+                    lucide_icon(icon).size(15).color(MUTED),
+                    text(label).size(13).color(TEXT),
+                ]
+                .spacing(10)
+                .align_y(iced::Alignment::Center),
+            )
+            .on_press(message)
+            .width(Fill)
+            .padding([8, 10])
+            .style(theme::ghost_button)
+        };
+        container(
+            column![
+                menu_row(
+                    if enabled { "\u{E12E}" } else { "\u{E13C}" },
+                    if enabled { "Pause" } else { "Resume" },
+                    Message::ToggleRoutine(id),
+                ),
+                menu_row("\u{E1F9}", "Edit", Message::EditRoutine(id)),
+                menu_row("\u{E18E}", "Delete", Message::RemoveRoutine(id))
+                    .style(theme::danger_button),
+            ]
+            .spacing(3)
+            .padding(8),
+        )
+        .width(190)
+        .style(|_| theme::panel(SURFACE, BORDER, 10.0))
+        .into()
     }
 
     fn tree_context_menu(&self, target: &TreeContextTarget) -> Element<'_, Message> {
@@ -3438,7 +7373,7 @@ impl Notiz {
                     text("ESC to close").size(10).color(DIM),
                 ],
                 input,
-                scrollable(results).height(390),
+                scrollable(results).height(390).style(theme::scrollbar),
                 text("↑↓ navigate  ·  Enter run  ·  Ctrl+K open/close")
                     .size(10)
                     .color(DIM),
@@ -4239,12 +8174,21 @@ impl Notiz {
         };
         let animation = if (self.sidebar_width - self.sidebar_target).abs() > 0.5
             || (self.inspector_width - self.inspector_target).abs() > 0.5
+            || {
+                let agent_target = if self.agent_config_open && self.agent_editor.is_some() {
+                    INSPECTOR_WIDTH
+                } else {
+                    0.0
+                };
+                (self.agent_config_width - agent_target).abs() > 0.5
+            }
             || (self.preview_scroll_ratio - self.preview_scroll_target).abs() > 0.002
             || (self.tree_drag_progress - if self.tree_drag.is_some() { 1.0 } else { 0.0 }).abs()
                 > 0.002
             || self.tab_reorder.is_some()
+            || self.chat_sending
         {
-            time::every(Duration::from_millis(16)).map(|_| Message::AnimationTick)
+            time::every(Duration::from_millis(ANIM_TICK_MS)).map(|_| Message::AnimationTick)
         } else {
             Subscription::none()
         };
@@ -4373,8 +8317,104 @@ fn shorten(value: &str, max_chars: usize) -> String {
     }
 }
 
+/// Formats a token count compactly: 980 → "980", 1_240 → "1.2k", 2_300_000 →
+/// "2.3M". Keeps the top-bar badge short while the tooltip shows the exact sum.
+fn compact_count(value: u64) -> String {
+    if value < 1_000 {
+        value.to_string()
+    } else if value < 1_000_000 {
+        format!("{:.1}k", value as f64 / 1_000.0)
+    } else {
+        format!("{:.1}M", value as f64 / 1_000_000.0)
+    }
+}
+
+/// One-call token accounting for a bubble tooltip, appending a cache note when
+/// the provider served part of the prompt from its prefix cache (discounted).
+fn format_usage(usage: &notiz_services::agents::Usage) -> String {
+    let base = format!(
+        "{} tokens  ·  {} in / {} out",
+        usage.total_tokens, usage.prompt_tokens, usage.completion_tokens
+    );
+    if usage.cached_tokens > 0 {
+        format!("{base}\n{} in cached (discounted)", usage.cached_tokens)
+    } else {
+        base
+    }
+}
+
 fn lucide_icon<'a>(codepoint: &'static str) -> iced::widget::Text<'a> {
     text(codepoint).font(Font::with_name("lucide"))
+}
+
+/// Static lucide codepoint for a plugin id, so the icon can be passed to
+/// [`lucide_icon`] without leaking a `String`.
+fn plugin_icon(id: &str) -> &'static str {
+    match id {
+        plugins::GMAIL_ID => "\u{E1A8}",
+        plugins::CALENDAR_ID => "\u{E0C9}",
+        plugins::BRAIN_ID => "\u{E3C6}",
+        _ => "\u{E13D}",
+    }
+}
+
+/// Brand accent for a plugin, used on the per-agent plugin tiles when granted.
+fn plugin_brand(id: &str) -> Color {
+    match id {
+        plugins::GMAIL_ID => Color::from_rgb(0.92, 0.26, 0.21), // Gmail red
+        plugins::CALENDAR_ID => Color::from_rgb(0.26, 0.52, 0.96), // Google blue
+        plugins::BRAIN_ID => INDIGO,
+        _ => INDIGO,
+    }
+}
+
+/// A plugin glyph sized for the tile selector. Google plugins use their real
+/// brand logos (embedded SVGs); anything else falls back to a lucide glyph.
+fn plugin_glyph<'a>(id: &str, size: f32, color: Color) -> Element<'a, Message> {
+    // Per-brand optical scale: the SVGs have different internal margins, so the
+    // Calendar mark (fills its whole 200×200 box) is drawn a touch smaller to
+    // match Gmail's (which has built-in padding) at the same tile size.
+    let brand: Option<(&'static [u8], f32)> = match id {
+        plugins::GMAIL_ID => Some((include_bytes!("../assets/gmail.svg"), 1.0)),
+        plugins::CALENDAR_ID => Some((include_bytes!("../assets/google_calendar.svg"), 0.82)),
+        _ => None,
+    };
+    if let Some((bytes, scale)) = brand {
+        let glyph = size * scale;
+        return container(
+            iced::widget::svg(iced::widget::svg::Handle::from_memory(bytes))
+                .width(glyph)
+                .height(glyph),
+        )
+        .width(size)
+        .height(size)
+        .center_x(size)
+        .center_y(size)
+        .into();
+    }
+    lucide_icon(plugin_icon(id)).size(size).color(color).into()
+}
+
+/// Button style for a plugin tile: filled when granted, ghosted otherwise.
+fn plugin_tile_button(_theme: &Theme, status: button::Status, granted: bool) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let background = if granted {
+        SURFACE
+    } else if hovered {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.04)
+    } else {
+        Color::TRANSPARENT
+    };
+    button::Style {
+        background: Some(Background::Color(background)),
+        text_color: TEXT,
+        border: Border {
+            color: if granted { INDIGO } else { BORDER },
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        ..button::Style::default()
+    }
 }
 
 fn search_highlight_format(
@@ -4401,6 +8441,85 @@ fn preview_scroll_id() -> iced::widget::Id {
     "notiz-preview-scroll".into()
 }
 
+fn chat_scroll_id() -> iced::widget::Id {
+    "notiz-chat-scroll".into()
+}
+
+fn chat_input_id() -> iced::widget::Id {
+    "notiz-chat-input".into()
+}
+
+/// Turns a minute interval into a short human cadence ("daily", "hourly",
+/// "every 30 min", "every 2 days").
+fn humanize_cadence(every_minutes: i64) -> String {
+    match every_minutes {
+        1 => "every minute".to_owned(),
+        60 => "hourly".to_owned(),
+        1440 => "daily".to_owned(),
+        10080 => "weekly".to_owned(),
+        m if m % 1440 == 0 => format!("every {} days", m / 1440),
+        m if m % 60 == 0 => format!("every {} hours", m / 60),
+        m => format!("every {m} min"),
+    }
+}
+
+/// Scrolls the chat log to the newest message. Called after sending and after a
+/// reply arrives so the conversation always follows the latest bubble.
+fn scroll_chat_to_bottom() -> Task<Message> {
+    iced::widget::operation::snap_to(
+        chat_scroll_id(),
+        scrollable::RelativeOffset { x: 0.0, y: 1.0 },
+    )
+}
+
+/// A centered day label (Today / Yesterday / YYYY-MM-DD) shown between messages
+/// from different days, like a chat app's date divider.
+/// Truncates a single line to `max` chars, adding an ellipsis when cut.
+fn truncate_inline(text: &str, max: usize) -> String {
+    let line = text.replace('\n', " ");
+    if line.chars().count() <= max {
+        return line;
+    }
+    let cut: String = line.chars().take(max).collect();
+    format!("{}…", cut.trim_end())
+}
+
+fn date_separator<'a>(label: String) -> Element<'a, Message> {
+    container(
+        container(text(label).size(11).color(MUTED))
+            .padding([3, 10])
+            .style(|_| theme::panel(SURFACE, BORDER, 10.0)),
+    )
+    .center_x(Fill)
+    .padding([2, 0])
+    .into()
+}
+
+/// The day bucket for a message timestamp, relative to the current day.
+fn format_chat_day(at: i64) -> String {
+    use chrono::{DateTime, Local, Utc};
+    let when = DateTime::<Utc>::from_timestamp(at, 0)
+        .map(|utc| utc.with_timezone(&Local))
+        .unwrap_or_else(Local::now);
+    let today = Local::now().date_naive();
+    let day = when.date_naive();
+    if day == today {
+        "Today".to_owned()
+    } else if (today - day).num_days() == 1 {
+        "Yesterday".to_owned()
+    } else {
+        when.format("%Y-%m-%d").to_string()
+    }
+}
+
+/// The wall-clock time (HH:MM) for a message timestamp in the local zone.
+fn format_chat_time(at: i64) -> String {
+    use chrono::{DateTime, Local, Utc};
+    DateTime::<Utc>::from_timestamp(at, 0)
+        .map(|utc| utc.with_timezone(&Local).format("%H:%M").to_string())
+        .unwrap_or_default()
+}
+
 fn snap_preview(ratio: f32) -> Task<Message> {
     iced::widget::operation::snap_to(
         preview_scroll_id(),
@@ -4419,12 +8538,18 @@ fn line_ratio(line: usize, line_count: usize) -> f32 {
     }
 }
 
-fn animate_value(value: &mut f32, target: f32, speed: f32) {
+/// A frame-rate-independent exponential approach toward `target`. `speed` is
+/// the fraction closed per 60fps-equivalent frame; it is rescaled by `frames`
+/// (elapsed time in 60fps units) so the motion feels identical at 60Hz or
+/// 120Hz, just smoother at higher refresh rates. Snaps to rest when close.
+fn animate_value_dt(value: &mut f32, target: f32, speed: f32, frames: f32) {
     let distance = target - *value;
     if distance.abs() <= 0.5 {
         *value = target;
     } else {
-        *value += distance * speed;
+        // (1 - speed) per 60fps frame, compounded over `frames` frames.
+        let retained = (1.0 - speed).clamp(0.0, 1.0).powf(frames);
+        *value = target - distance * retained;
     }
 }
 

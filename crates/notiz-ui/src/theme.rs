@@ -1,4 +1,6 @@
-use iced::widget::{button, container, text_input};
+use iced::widget::pick_list::Style as PickListStyle;
+use iced::widget::scrollable::{Rail, Scroller, Status as ScrollStatus, Style as ScrollStyle};
+use iced::widget::{button, container, pick_list::Status as PickListStatus, text_input};
 use iced::{Background, Border, Color, Shadow, Theme};
 
 pub const BACKGROUND: Color = Color::from_rgb8(0x10, 0x10, 0x10);
@@ -31,6 +33,25 @@ pub fn panel(background: Color, border: Color, radius: f32) -> container::Style 
         },
         shadow: Shadow::default(),
         snap: true,
+    }
+}
+
+/// Dropdown style for source/model pickers, matching the dark text inputs.
+pub fn pick_list(_theme: &Theme, status: PickListStatus) -> PickListStyle {
+    let border_color = match status {
+        PickListStatus::Hovered | PickListStatus::Opened { .. } => INDIGO,
+        PickListStatus::Active => BORDER,
+    };
+    PickListStyle {
+        text_color: TEXT,
+        placeholder_color: DIM,
+        handle_color: MUTED,
+        background: Background::Color(SURFACE),
+        border: Border {
+            color: border_color,
+            width: 1.0,
+            radius: 9.0.into(),
+        },
     }
 }
 
@@ -175,6 +196,21 @@ pub fn palette_item(active: bool, status: button::Status) -> button::Style {
     }
 }
 
+/// One segment of a Notes/Agents toggle: active reads as a solid indigo pill,
+/// inactive stays quiet and only brightens on hover.
+pub fn segment_button(active: bool) -> button::Style {
+    button::Style {
+        background: Some(Background::Color(if active { INDIGO } else { SURFACE })),
+        text_color: if active { BACKGROUND } else { MUTED },
+        border: Border {
+            radius: 8.0.into(),
+            ..Border::default()
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
 pub fn ghost_button(_theme: &Theme, status: button::Status) -> button::Style {
     button::Style {
         background: matches!(status, button::Status::Hovered)
@@ -190,6 +226,71 @@ pub fn ghost_button(_theme: &Theme, status: button::Status) -> button::Style {
         },
         shadow: Shadow::default(),
         snap: true,
+    }
+}
+
+/// A borderless, bubble-less icon button: just the glyph, with a faint tint on
+/// hover. For secondary controls (e.g. collapse panel) that shouldn't carry the
+/// filled square the primary rail icons use.
+pub fn ghost_icon_button(_theme: &Theme, status: button::Status) -> button::Style {
+    button::Style {
+        background: matches!(status, button::Status::Hovered)
+            .then_some(Background::Color(SURFACE_HOVER)),
+        text_color: if matches!(status, button::Status::Hovered) {
+            TEXT
+        } else {
+            MUTED
+        },
+        border: Border {
+            radius: 9.0.into(),
+            ..Border::default()
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// A minimal, overlay-style scrollbar: the rail (track) is fully transparent and
+/// the thumb is invisible at rest, fading in to a faint pill only while the
+/// pointer is over the scrollbar or dragging it. Keeps content clean.
+pub fn scrollbar(theme: &Theme, status: ScrollStatus) -> ScrollStyle {
+    // Thumb opacity by interaction: hidden at rest, faint on hover, clearer
+    // while dragging. The rail is always transparent.
+    let thumb_alpha = match status {
+        ScrollStatus::Active { .. } => 0.0,
+        ScrollStatus::Hovered {
+            is_vertical_scrollbar_hovered,
+            is_horizontal_scrollbar_hovered,
+            ..
+        } => {
+            if is_vertical_scrollbar_hovered || is_horizontal_scrollbar_hovered {
+                0.32
+            } else {
+                0.14
+            }
+        }
+        ScrollStatus::Dragged { .. } => 0.45,
+    };
+    let rail = Rail {
+        background: None,
+        border: Border::default(),
+        scroller: Scroller {
+            background: Background::Color(Color {
+                a: thumb_alpha,
+                ..TEXT
+            }),
+            border: Border {
+                radius: 4.0.into(),
+                ..Border::default()
+            },
+        },
+    };
+    ScrollStyle {
+        container: container::Style::default(),
+        vertical_rail: rail,
+        horizontal_rail: rail,
+        gap: None,
+        auto_scroll: iced::widget::scrollable::default(theme, status).auto_scroll,
     }
 }
 
@@ -273,6 +374,25 @@ pub fn input(_theme: &Theme, status: text_input::Status) -> text_input::Style {
     }
 }
 
+/// Bordered multiline editor matching [`input`], for the agent role field.
+pub fn text_editor(
+    _theme: &Theme,
+    status: iced::widget::text_editor::Status,
+) -> iced::widget::text_editor::Style {
+    let focused = matches!(status, iced::widget::text_editor::Status::Focused { .. });
+    iced::widget::text_editor::Style {
+        background: Background::Color(BACKGROUND),
+        border: Border {
+            color: if focused { INDIGO } else { BORDER },
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        placeholder: DISABLED,
+        value: TEXT,
+        selection: Color::from_rgba(1.0, 0.78, 0.60, 0.45),
+    }
+}
+
 pub fn inline_input(_theme: &Theme, status: text_input::Status) -> text_input::Style {
     let focused = matches!(status, text_input::Status::Focused { .. });
     text_input::Style {
@@ -306,5 +426,78 @@ pub fn palette_input(_theme: &Theme, status: text_input::Status) -> text_input::
         placeholder: DISABLED,
         value: TEXT,
         selection: Color::from_rgba(1.0, 0.78, 0.60, 0.40),
+    }
+}
+
+/// Rounded "pill" input used by the chat composer.
+pub fn pill_input(_theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let focused = matches!(status, text_input::Status::Focused { .. });
+    text_input::Style {
+        background: Background::Color(SURFACE),
+        border: Border {
+            color: if focused { INDIGO } else { BORDER },
+            width: 1.0,
+            radius: 22.0.into(),
+        },
+        icon: MUTED,
+        placeholder: DISABLED,
+        value: TEXT,
+        selection: Color::from_rgba(1.0, 0.78, 0.60, 0.45),
+    }
+}
+
+/// A round-ish color swatch; selected swatches get a bright ring.
+pub fn swatch(color: Color, selected: bool) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(color)),
+        border: Border {
+            color: if selected {
+                TEXT
+            } else {
+                Color { a: 0.35, ..TEXT }
+            },
+            width: if selected { 2.0 } else { 1.0 },
+            radius: 11.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// A rail card for an agent: when selected it is tinted with the agent's own
+/// accent color and gets a matching border, so the active agent pops whatever
+/// its color is (the old near-invisible peach tint didn't).
+pub fn agent_card(accent: Color, selected: bool, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered);
+    let background = if selected {
+        Color { a: 0.20, ..accent }
+    } else if hovered {
+        SURFACE_HOVER
+    } else {
+        Color::TRANSPARENT
+    };
+    button::Style {
+        background: Some(Background::Color(background)),
+        text_color: if selected { TEXT } else { MUTED },
+        border: Border {
+            color: if selected { accent } else { Color::TRANSPARENT },
+            width: if selected { 1.0 } else { 0.0 },
+            radius: 9.0.into(),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// A small circular accent badge (e.g. the "lead agent" star), with a ring that
+/// matches the sidebar so it reads as a cut-out over the avatar.
+pub fn badge(color: Color) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(color)),
+        border: Border {
+            color: SIDEBAR,
+            width: 2.5,
+            radius: 12.0.into(),
+        },
+        ..container::Style::default()
     }
 }

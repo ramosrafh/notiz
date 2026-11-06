@@ -1,3 +1,4 @@
+mod agent_face;
 mod app;
 mod graph;
 mod searchable_markdown;

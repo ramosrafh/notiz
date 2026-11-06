@@ -5,6 +5,7 @@ pkgs.mkShell {
     cargo
     clippy
     cmake
+    dbus
     perl
     pkg-config
     rust-analyzer

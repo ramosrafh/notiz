@@ -4,6 +4,13 @@ use std::{
     path::PathBuf,
 };
 
+pub mod agents;
+pub mod brain;
+pub mod google;
+pub mod oauth;
+pub mod plugins;
+pub mod shared_memory;
+
 use directories::ProjectDirs;
 use notiz_core::{Backlink, KnowledgeGraph, Note, NoteSummary, normalize_tag, normalize_title};
 use notiz_storage::Vault;

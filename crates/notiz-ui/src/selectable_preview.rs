@@ -232,7 +232,7 @@ impl Document {
         document
     }
 
-    pub fn view(&self, query: &str) -> Element<'_, String> {
+    pub fn view(&self, query: &str) -> Element<'static, String> {
         let query = query.trim();
 
         // `iced_selection` positions the selection using a single line height per
