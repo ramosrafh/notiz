@@ -3508,6 +3508,17 @@ impl Notiz {
         Some(block)
     }
 
+    /// Whether the latest real user turn (skipping injected `[tool …]` results)
+    /// is a scheduled routine. Determines routine-only behaviour such as the
+    /// `[NO_UPDATE]` silent reply.
+    fn is_routine_run(&self) -> bool {
+        self.chat_messages
+            .iter()
+            .rev()
+            .find(|message| message.role == ChatRole::User && !message.content.starts_with("[tool"))
+            .is_some_and(|message| message.content.starts_with("[routine:"))
+    }
+
     /// Scrolls the chat to the bottom only when the view is pinned there,
     /// so streaming deltas never yank a user who scrolled up to read.
     fn follow_chat_if_pinned(&self) -> Task<Message> {
@@ -3531,14 +3542,34 @@ impl Notiz {
     ) -> Task<Message> {
         let reply = completion.content;
         let usage = completion.usage;
+        // `[NO_UPDATE]` is a routine-only marker. Silently absorb it for a
+        // scheduled run, but if the model emits it during a normal conversation
+        // (it sometimes does, mislead by prior routine turns), never swallow the
+        // turn — strip the marker and show whatever prose remains so the chat
+        // doesn't appear to freeze.
         if is_silent_reply(&reply) {
-            // Keep accounting/history, but never render a placeholder, animate,
-            // scroll, or notify for a routine that has nothing to report.
-            let mut message = ChatMessage::now(ChatRole::Assistant, "[NO_UPDATE]");
+            if self.is_routine_run() {
+                let mut message = ChatMessage::now(ChatRole::Assistant, "[NO_UPDATE]");
+                message.usage = usage;
+                self.chat_messages.push(message);
+                self.persist_history(responder);
+                return Task::none();
+            }
+            let salvaged = reply
+                .trim()
+                .strip_prefix("[NO_UPDATE]")
+                .unwrap_or("")
+                .trim();
+            let shown = if salvaged.is_empty() {
+                "I didn't find anything new.".to_owned()
+            } else {
+                salvaged.to_owned()
+            };
+            let mut message = ChatMessage::now(ChatRole::Assistant, shown);
             message.usage = usage;
             self.chat_messages.push(message);
             self.persist_history(responder);
-            return Task::none();
+            return self.follow_chat_if_pinned();
         }
         // A tool call? Route reads to auto-run, writes to approval.
         if let Some(task) = self.handle_tool_reply(responder, &reply) {
@@ -3634,12 +3665,7 @@ impl Notiz {
         }
         // Tool results are injected as User turns; look past them to determine
         // whether this completion still belongs to a scheduled run.
-        let routine_run = self
-            .chat_messages
-            .iter()
-            .rev()
-            .find(|message| message.role == ChatRole::User && !message.content.starts_with("[tool"))
-            .is_some_and(|message| message.content.starts_with("[routine:"));
+        let routine_run = self.is_routine_run();
         if routine_run {
             messages.push(ChatMessage::now(
                 ChatRole::System,
@@ -3651,14 +3677,16 @@ impl Notiz {
         } else {
             // Interactive turn: invite (don't require) up to three short follow-up
             // questions on a final `Follow-ups:` line. The UI strips that line and
-            // renders the items as tappable chips.
+            // renders the items as tappable chips. [NO_UPDATE] is a routine-only
+            // marker; forbid it here so a normal reply is never swallowed.
             messages.push(ChatMessage::now(
                 ChatRole::System,
-                "When it would genuinely help the user go deeper, you may end your reply with a \
-                 single final line formatted exactly as `Follow-ups: question one | question two \
-                 | question three` (up to three short, specific suggestions, separated by `|`). \
-                 Omit the line entirely when no useful follow-up exists. Never mention this \
-                 mechanism in your prose.",
+                "Never reply with [NO_UPDATE]; that marker is only for automated routines. Always \
+                 answer the user directly. When it would genuinely help the user go deeper, you \
+                 may end your reply with a single final line formatted exactly as `Follow-ups: \
+                 question one | question two | question three` (up to three short, specific \
+                 suggestions, separated by `|`). Omit the line entirely when no useful follow-up \
+                 exists. Never mention this mechanism in your prose.",
             ));
         }
         messages.extend(build_context(&self.chat_messages, &messages));
@@ -10741,6 +10769,10 @@ mod tests {
         let agent = Uuid::new_v4(); // Not configured: never writes real history.
         app.chat_agent = Some(agent);
         app.chat_messages.clear();
+        // The silent [NO_UPDATE] absorption only applies to a routine run, so
+        // seed the latest user turn as a routine prompt.
+        app.chat_messages
+            .push(ChatMessage::now(ChatRole::User, "[routine: test]\ncheck"));
         let usage = Usage {
             prompt_tokens: 20,
             completion_tokens: 3,
@@ -10751,7 +10783,8 @@ mod tests {
         };
         for delta in ["[", "NO_", "UPDATE]"] {
             let _ = app.update(Message::ChatStream(agent, StreamEvent::Delta(delta.into())));
-            assert!(app.chat_messages.is_empty());
+            // Only the seeded routine turn exists; no visible streamed bubble yet.
+            assert_eq!(app.chat_messages.len(), 1);
         }
         let _ = app.update(Message::ChatStream(
             agent,
@@ -10762,8 +10795,9 @@ mod tests {
         ));
         assert!(!app.chat_sending);
         assert!(app.typing.is_none());
-        assert!(is_internal_message(&app.chat_messages[0]));
-        assert_eq!(app.chat_messages[0].usage, Some(usage));
+        // The absorbed reply follows the seeded routine turn and stays internal.
+        assert!(is_internal_message(&app.chat_messages[1]));
+        assert_eq!(app.chat_messages[1].usage, Some(usage));
         for content in [
             "",
             " \n\t",
@@ -10779,6 +10813,32 @@ mod tests {
             ChatRole::Assistant,
             "A new email arrived."
         )));
+    }
+
+    #[test]
+    fn no_update_during_a_normal_chat_is_salvaged_not_swallowed() {
+        use notiz_services::agents::Completion;
+        let mut workspace = TestWorkspace::new();
+        let app = &mut workspace.app;
+        let agent = Uuid::new_v4();
+        app.chat_agent = Some(agent);
+        app.chat_messages.clear();
+        // A real user question (not a routine): the model wrongly leads with the
+        // routine-only marker, but the turn must still produce a visible bubble.
+        app.chat_messages
+            .push(ChatMessage::now(ChatRole::User, "send me a test email"));
+        let _ = app.apply_completion(
+            agent,
+            Completion {
+                content: "[NO_UPDATE] I couldn't find the pricing email.".into(),
+                usage: None,
+            },
+            false,
+        );
+        let last = app.chat_messages.last().unwrap();
+        assert_eq!(last.role, ChatRole::Assistant);
+        assert_eq!(last.content, "I couldn't find the pricing email.");
+        assert!(!is_internal_message(last));
     }
 
     #[test]
