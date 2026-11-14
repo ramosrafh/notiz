@@ -55,6 +55,28 @@ pub fn pick_list(_theme: &Theme, status: PickListStatus) -> PickListStyle {
     }
 }
 
+/// The dropped-open menu for [`pick_list`], styled to match the app's dark
+/// panels (rounded surface, subtle border, soft selection) instead of the stock
+/// opaque list with a jarring solid-accent highlight.
+pub fn pick_list_menu(_theme: &Theme) -> iced::widget::overlay::menu::Style {
+    iced::widget::overlay::menu::Style {
+        background: Background::Color(SURFACE),
+        border: Border {
+            color: BORDER,
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        text_color: TEXT,
+        selected_text_color: TEXT,
+        selected_background: Background::Color(SURFACE_HOVER),
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
+            offset: iced::Vector::new(0.0, 6.0),
+            blur_radius: 18.0,
+        },
+    }
+}
+
 pub fn note_button(active: bool, status: button::Status) -> button::Style {
     let background = if active {
         Color::from_rgba(1.0, 0.78, 0.60, 0.09)
@@ -443,6 +465,20 @@ pub fn pill_input(_theme: &Theme, status: text_input::Status) -> text_input::Sty
         placeholder: DISABLED,
         value: TEXT,
         selection: Color::from_rgba(1.0, 0.78, 0.60, 0.45),
+    }
+}
+
+/// A pill-shaped container matching [`pill_input`], for non-text content shown
+/// in the composer slot (e.g. the recording meter or a transcribing notice).
+pub fn pill_input_container(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(SURFACE)),
+        border: Border {
+            color: BORDER,
+            width: 1.0,
+            radius: 22.0.into(),
+        },
+        ..container::Style::default()
     }
 }
 

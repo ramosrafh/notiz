@@ -2,6 +2,7 @@
 
 pkgs.mkShell {
   packages = with pkgs; [
+    alsa-lib
     cargo
     clippy
     cmake
@@ -14,6 +15,7 @@ pkgs.mkShell {
   ];
 
   LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (with pkgs; [
+    alsa-lib
     libxkbcommon
     vulkan-loader
     wayland

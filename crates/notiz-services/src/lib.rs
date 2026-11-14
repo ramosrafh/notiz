@@ -6,7 +6,9 @@ use std::{
 
 pub mod agents;
 pub mod brain;
+pub mod dictation;
 pub mod google;
+pub mod notify;
 pub mod oauth;
 pub mod plugins;
 pub mod shared_memory;

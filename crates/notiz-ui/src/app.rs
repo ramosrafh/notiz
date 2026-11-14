@@ -26,7 +26,7 @@ use crate::searchable_markdown;
 use crate::selectable_preview;
 use crate::theme::{
     self, BACKGROUND, BORDER, DANGER, DIM, INDIGO, INDIGO_LIGHT, MUTED, SIDEBAR, SUCCESS, SURFACE,
-    TEXT,
+    SURFACE_ACTIVE, TEXT,
 };
 
 const SIDEBAR_DEFAULT_WIDTH: f32 = 288.0;
@@ -54,6 +54,12 @@ const INSPECTOR_COLLAPSED_WIDTH: f32 = 52.0;
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(650);
 const PREVIEW_DELAY: Duration = Duration::from_millis(140);
 const UI_FONT: Font = Font::with_name("Inter");
+/// Inter at a medium weight, for names/titles that need a touch more presence
+/// than the regular UI font without reading as bold.
+const UI_FONT_MEDIUM: Font = Font {
+    weight: iced::font::Weight::Medium,
+    ..Font::with_name("Inter")
+};
 const CODE_FONT: Font = Font::with_name("JetBrains Mono");
 
 pub fn run(services: AppServices) -> iced::Result {
@@ -64,6 +70,7 @@ pub fn run(services: AppServices) -> iced::Result {
     )
     .title("Notiz")
     .theme(Notiz::theme)
+    .scale_factor(Notiz::scale_factor)
     .subscription(Notiz::subscription)
     .font(iced_lucide::FONT_BYTES)
     .font(include_bytes!("../../../assets/fonts/inter-variable.ttf").as_slice())
@@ -333,6 +340,8 @@ enum Message {
     DismissLinkSuggestions,
     SetMode(WorkspaceMode),
     VimMode(WorkspaceMode),
+    /// Adjust the whole-interface zoom: +1 larger, -1 smaller, 0 reset.
+    ZoomUi(i8),
     Undo,
     Redo,
     SaveRequested,
@@ -370,11 +379,18 @@ enum Message {
     TogglePalette,
     CloseOverlay,
     CloseWindow(iced::window::Id),
+    /// The window was resized; carries the new width (for right-anchored overlays).
+    WindowResized(f32),
     PaletteQueryChanged(String),
     PaletteMove(i32),
     PaletteSubmit,
     PaletteExecute(PaletteAction),
     PreviewScrolled(f32),
+    /// The chat log was scrolled; carries the relative vertical offset (0=top,
+    /// 1=bottom) so streaming only auto-follows when the user is at the bottom.
+    ChatScrolled(f32),
+    /// Reveal an older page of messages in the chat log (WhatsApp-style).
+    ChatRevealOlder,
     ToggleNoteSearch,
     NoteSearchChanged(String),
     NavigateNoteSearch(i32),
@@ -407,7 +423,16 @@ enum Message {
     RunRoutine(Uuid),
     ChatInputChanged(String),
     SendChat,
-    ChatReplied(Uuid, Result<notiz_services::agents::Completion, String>),
+    /// Background auto-compaction finished: fold older turns into a summary.
+    /// Carries the agent, the summary text, and how many leading turns it
+    /// replaces (so edits that arrived meanwhile are preserved).
+    Compacted(Uuid, Result<(String, usize), String>),
+    /// Toggle voice dictation: start recording the mic, or stop and transcribe.
+    ToggleDictation,
+    /// Transcription finished: append the recognized text to the composer.
+    DictationFinished(Result<String, String>),
+    /// A streaming chat reply produced one event (token delta, done, or error).
+    ChatStream(Uuid, notiz_services::agents::StreamEvent),
     /// A delegated teammate finished; fold its answer back to the lead agent.
     TeammateReplied(Result<notiz_services::agents::Completion, String>),
     /// A tool a delegated teammate asked for finished; continue its loop.
@@ -466,11 +491,22 @@ enum Message {
     NewSource,
     EditSource(Uuid),
     DeleteSource(Uuid),
+    /// Ask a local source to unload its resident model and free RAM.
+    UnloadSource(Uuid),
+    /// Result of an [`UnloadSource`] request (provider name + outcome).
+    SourceUnloaded(String, Result<(), String>),
     SourceField(SourceField),
     SourceToggleEnv(bool),
     SaveSource,
     CancelSource,
     SettingsTab(SettingsTab),
+    // --- Voice dictation ---
+    DictationBaseUrl(String),
+    DictationModel(String),
+    DictationLoadToggle(bool),
+    /// Fetch the transcription server's available models for the Voice dropdown.
+    VoiceFetchModels,
+    VoiceModelsFetched(Result<Vec<String>, String>),
     // --- Plugins ---
     TogglePlugin(String, bool),
     PluginClientId(String, String),
@@ -505,6 +541,7 @@ enum SettingsTab {
     Sources,
     Plugins,
     Teams,
+    Voice,
 }
 
 struct Notiz {
@@ -538,6 +575,9 @@ struct Notiz {
     tree_nest_target: Option<String>,
     tree_drag_progress: f32,
     collapsed_folders: HashSet<String>,
+    /// Folders already seen this session; used to collapse only folders the
+    /// first time they appear, so user-expanded folders stay open.
+    known_folders: HashSet<String>,
     active_note: Option<Note>,
     editor: text_editor::Content,
     undo_stack: Vec<EditorSnapshot>,
@@ -576,6 +616,13 @@ struct Notiz {
     preview_scroll_programmatic: bool,
     cursor_x: f32,
     cursor_y: f32,
+    /// Last known window width, tracked so overlays anchored to the right panel
+    /// (e.g. the routine context menu) can be placed even when the global cursor
+    /// reading is stale over a captured widget.
+    window_width: f32,
+    /// Whole-interface zoom factor applied via the window's scale factor. 1.0 is
+    /// native; Ctrl+'='/'−' step it, Ctrl+'0' resets. Clamped to a sane range.
+    ui_scale: f32,
     tab_drag: Option<TabDrag>,
     tab_hold: Option<WorkspaceTab>,
     tab_reorder: Option<TabReorderAnimation>,
@@ -608,6 +655,22 @@ struct Notiz {
     chat_messages: Vec<ChatMessage>,
     chat_input: String,
     chat_sending: bool,
+    /// Whether the chat log is pinned to the bottom. Starts true; set false when
+    /// the user scrolls up, so streaming deltas stop yanking the view down, and
+    /// back to true once they scroll near the bottom again.
+    chat_at_bottom: bool,
+    /// How many of the most recent messages to render. The full history lives in
+    /// `chat_messages`; we only build widgets for the tail and reveal older
+    /// turns in pages (WhatsApp-style "Load earlier messages") so a long chat
+    /// stays light. Reset whenever the open conversation changes.
+    chat_start: usize,
+    /// An active microphone capture, while dictation is recording.
+    dictation: Option<notiz_services::dictation::Recording>,
+    /// True while the recorded audio is being transcribed.
+    transcribing: bool,
+    /// True while a background compaction summary is being generated, so only
+    /// one runs at a time.
+    compacting: bool,
     /// Short label shown in the thinking bubble while a tool runs (e.g.
     /// "Consulting Gmail…"); `None` means an ordinary completion is in flight.
     chat_activity: Option<String>,
@@ -624,6 +687,14 @@ struct Notiz {
     expanded_handoffs: HashSet<usize>,
     /// Animation phase for the "thinking" indicator while a reply is in flight.
     chat_anim: u32,
+    /// Typewriter reveal for the just-arrived assistant reply: the chat-log
+    /// index being revealed, how many chars are shown so far (fractional for
+    /// smooth speed), and the full char count. `None` when nothing is typing.
+    typing: Option<Typing>,
+    /// In-flight streaming reply: which agent is responding and the text seen so
+    /// far. While set, deltas are appended live; on completion it is cleared and
+    /// the full reply runs through the same tool/delegation checks as before.
+    streaming: Option<StreamingReply>,
     agent_editor: Option<AgentEditor>,
     agent_config_open: bool,
     /// Animated width of the right agent-config panel (0 when closed), so it
@@ -643,6 +714,10 @@ struct Notiz {
     agent_role: text_editor::Content,
     /// Searchable model list for the agent editor's model picker.
     model_options: combo_box::State<String>,
+    /// Searchable model list for the Voice (dictation) model picker.
+    voice_models: combo_box::State<String>,
+    /// True while the Voice model list is being fetched.
+    voice_loading_models: bool,
 }
 
 /// Quick-create draft: a new agent only picks an icon, a name and a color.
@@ -761,6 +836,13 @@ fn plain_preview(content: &str) -> String {
 
 /// Internal bookkeeping messages (raw tool-call JSON, tool results, decline
 /// notes) that drive the agent loop but should not clutter the visible chat.
+/// An explicit no-update response is internal bookkeeping, never a chat bubble.
+/// Empty legacy replies are hidden too (the Markdown viewer calls them "Empty note").
+fn is_silent_reply(content: &str) -> bool {
+    let content = content.trim();
+    content.is_empty() || content == "[NO_UPDATE]"
+}
+
 fn is_internal_message(message: &ChatMessage) -> bool {
     match message.role {
         ChatRole::User => {
@@ -775,9 +857,34 @@ fn is_internal_message(message: &ChatMessage) -> bool {
                 // the chat shows only the agent's scheduled reply.
                 || trimmed.starts_with("[routine:")
         }
-        ChatRole::Assistant => notiz_services::agents::parse_tool_call(&message.content).is_some(),
+        ChatRole::Assistant => {
+            is_silent_reply(&message.content)
+                || notiz_services::agents::parse_tool_call(&message.content).is_some()
+        }
         ChatRole::System => true,
     }
+}
+
+/// Match items the transcript actually renders, including summary/handoff chips.
+fn is_chat_item(message: &ChatMessage) -> bool {
+    is_summary(message)
+        || handoff_instruction(message).is_some()
+        || called_by(message).is_some()
+        || !is_internal_message(message)
+}
+
+/// Locate a page of visible items before `end`, including intervening tool turns.
+fn chat_page_start(history: &[ChatMessage], end: usize) -> usize {
+    let mut remaining = CHAT_PAGE_SIZE;
+    for index in (0..end.min(history.len())).rev() {
+        if is_chat_item(&history[index]) {
+            remaining -= 1;
+            if remaining == 0 {
+                return index;
+            }
+        }
+    }
+    0
 }
 
 /// If a message is a handoff marker (`[handoff to Name] instruction`), returns
@@ -873,13 +980,38 @@ impl SourceEditor {
     }
 }
 
+/// Typewriter reveal state for the latest assistant reply, so answers appear to
+/// stream in character-by-character (like ChatGPT) even though the backend
+/// returns the whole message at once.
+#[derive(Debug, Clone, Copy)]
+struct Typing {
+    /// Index of the message in `chat_messages` being revealed.
+    index: usize,
+    /// Characters shown so far (fractional for smooth, framerate-scaled speed).
+    shown: f32,
+    /// Total characters in the full reply.
+    total: usize,
+}
+
+/// Tracks a streaming reply as tokens arrive. Once the stream finishes, the
+/// accumulated `text` is handed to the same handler non-streaming replies use,
+/// so tool calls and `@teammate` handoffs are detected on the whole reply.
+#[derive(Debug, Clone)]
+struct StreamingReply {
+    /// Text accumulated so far across deltas.
+    text: String,
+    /// Index of the live bubble in `chat_messages`, once one is shown. Stays
+    /// `None` until we are confident the reply is prose (not a tool/handoff),
+    /// so raw JSON tool calls never flash on screen.
+    bubble: Option<usize>,
+}
+
 /// A `pick_list` option that shows a provider's name but carries its id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProviderOption {
     id: Uuid,
     name: String,
 }
-
 impl std::fmt::Display for ProviderOption {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.name)
@@ -960,6 +1092,7 @@ impl Notiz {
                 tree_nest_target: None,
                 tree_drag_progress: 0.0,
                 collapsed_folders: HashSet::new(),
+                known_folders: HashSet::new(),
                 active_note: None,
                 editor: text_editor::Content::new(),
                 undo_stack: Vec::new(),
@@ -998,6 +1131,8 @@ impl Notiz {
                 preview_scroll_programmatic: false,
                 cursor_x: 0.0,
                 cursor_y: 0.0,
+                window_width: 1280.0,
+                ui_scale: 1.0,
                 tab_drag: None,
                 tab_hold: None,
                 tab_reorder: None,
@@ -1026,15 +1161,22 @@ impl Notiz {
                 agent_memory,
                 agent_config,
                 chat_agent,
+                chat_start: chat_page_start(&chat_messages, chat_messages.len()),
                 chat_messages,
                 chat_input: String::new(),
                 chat_sending: false,
+                chat_at_bottom: true,
+                dictation: None,
+                transcribing: false,
+                compacting: false,
                 chat_activity: None,
                 pending_tool: None,
                 tool_depth: 0,
                 delegation: None,
                 expanded_handoffs: HashSet::new(),
                 chat_anim: 0,
+                typing: None,
+                streaming: None,
                 agent_editor: None,
                 agent_config_open: false,
                 agent_config_width: 0.0,
@@ -1047,6 +1189,8 @@ impl Notiz {
                 team_name_input: String::new(),
                 agent_role: text_editor::Content::new(),
                 model_options: combo_box::State::new(Vec::new()),
+                voice_models: combo_box::State::new(Vec::new()),
+                voice_loading_models: false,
             },
             initialize,
         )
@@ -1367,6 +1511,18 @@ impl Notiz {
                     tasks.push(iced::widget::operation::focus(note_editor_id()));
                 }
                 return Task::batch(tasks);
+            }
+            Message::ZoomUi(direction) => {
+                // Step the interface zoom in ~10% increments, or reset on 0.
+                // The window's scale_factor reads `ui_scale`, so this grows or
+                // shrinks every widget uniformly.
+                self.ui_scale = match direction {
+                    0 => 1.0,
+                    d if d > 0 => (self.ui_scale + 0.1).min(2.0),
+                    _ => (self.ui_scale - 0.1).max(0.6),
+                };
+                // Round to avoid float drift piling up over many presses.
+                self.ui_scale = (self.ui_scale * 100.0).round() / 100.0;
             }
             Message::Undo => return self.apply_history(true),
             Message::Redo => return self.apply_history(false),
@@ -1866,6 +2022,9 @@ impl Notiz {
                 };
             }
             Message::SidebarResizeStart => self.sidebar_resizing = true,
+            Message::WindowResized(width) => {
+                self.window_width = width;
+            }
             Message::SidebarCursorMoved(x, y) => {
                 self.cursor_x = x;
                 self.cursor_y = y;
@@ -2056,6 +2215,19 @@ impl Notiz {
                     PaletteAction::OpenNote(id) => self.update(Message::OpenNote(id)),
                 };
             }
+            Message::ChatScrolled(ratio) => {
+                // Treat "near the bottom" as pinned so a trailing line or the
+                // scrollbar's own rounding doesn't unpin mid-stream.
+                self.chat_at_bottom = ratio >= 0.985;
+            }
+            Message::ChatRevealOlder => {
+                // Anchor the oldest loaded turn: new messages and compaction
+                // dividers must not push already-loaded bubbles out of view.
+                self.chat_start = chat_page_start(&self.chat_messages, self.chat_start);
+                // Revealing older turns means the user is reading up, not at the
+                // bottom — don't let the next tick yank them back down.
+                self.chat_at_bottom = false;
+            }
             Message::PreviewScrolled(ratio) => {
                 let ratio = ratio.clamp(0.0, 1.0);
                 if self.preview_scroll_programmatic {
@@ -2112,8 +2284,21 @@ impl Notiz {
                 }
             }
             Message::AnimationTick => {
-                if self.chat_sending {
+                // Drive the chat phase clock whenever something is animating off
+                // it: the "thinking" dots while sending, and the mic level meter
+                // while recording.
+                if self.chat_sending || self.dictation.is_some() {
                     self.chat_anim = self.chat_anim.wrapping_add(1);
+                }
+                // Advance the typewriter reveal of the latest reply. Speed scales
+                // with length so long answers don't crawl, with a floor so short
+                // ones still read as "typing". ~`chars/sec` at 60fps-equivalent.
+                if let Some(typing) = self.typing.as_mut() {
+                    let per_second = (typing.total as f32 / 1.6).clamp(60.0, 900.0);
+                    typing.shown += per_second / 60.0 * ANIM_FRAME_SCALE;
+                    if typing.shown >= typing.total as f32 {
+                        self.typing = None;
+                    }
                 }
                 animate_ratio(
                     &mut self.tree_drag_progress,
@@ -2252,6 +2437,11 @@ impl Notiz {
                 let switched = self.chat_agent != Some(id);
                 if switched {
                     self.chat_messages = self.agent_memory.load_history(id);
+                    self.chat_start =
+                        chat_page_start(&self.chat_messages, self.chat_messages.len());
+                    // Abandon any in-flight stream/typewriter from the old chat.
+                    self.streaming = None;
+                    self.typing = None;
                 }
                 self.chat_agent = Some(id);
                 self.agent_config.selected_agent = Some(id);
@@ -2298,7 +2488,7 @@ impl Notiz {
                     self.chat_input = format!(
                         "Update the routine \"{}\" ({}). New instructions:\n{}",
                         routine.title,
-                        humanize_cadence(routine.every_minutes),
+                        routine.cadence_label(),
                         routine.prompt
                     );
                     return iced::widget::operation::focus(chat_input_id());
@@ -2308,6 +2498,54 @@ impl Notiz {
                 return self.run_routine(id);
             }
             Message::ChatInputChanged(value) => self.chat_input = value,
+            Message::ToggleDictation => {
+                if self.transcribing {
+                    return Task::none();
+                }
+                if let Some(recording) = self.dictation.take() {
+                    // Stop + transcribe off the UI thread.
+                    let config = self.agent_config.dictation.clone();
+                    self.transcribing = true;
+                    self.status = "Transcribing…".into();
+                    return Task::perform(
+                        async move {
+                            let wav = tokio::task::spawn_blocking(move || recording.stop())
+                                .await
+                                .map_err(|error| error.to_string())??;
+                            notiz_services::dictation::transcribe(config, wav).await
+                        },
+                        Message::DictationFinished,
+                    );
+                }
+                match notiz_services::dictation::Recording::start() {
+                    Ok(recording) => {
+                        self.dictation = Some(recording);
+                        self.status = "Recording… click again to transcribe".into();
+                    }
+                    Err(error) => self.status = error,
+                }
+                return iced::widget::operation::focus(chat_input_id());
+            }
+            Message::DictationFinished(result) => {
+                self.transcribing = false;
+                match result {
+                    Ok(text) if !text.is_empty() => {
+                        if self.chat_input.is_empty() {
+                            self.chat_input = text;
+                        } else {
+                            // Append to whatever the user already typed.
+                            if !self.chat_input.ends_with(' ') {
+                                self.chat_input.push(' ');
+                            }
+                            self.chat_input.push_str(&text);
+                        }
+                        self.status = "Transcribed".into();
+                    }
+                    Ok(_) => self.status = "Nothing was transcribed".into(),
+                    Err(error) => self.status = error,
+                }
+                return iced::widget::operation::focus(chat_input_id());
+            }
             Message::SendChat => {
                 let prompt = self.chat_input.trim().to_owned();
                 if prompt.is_empty() || self.chat_sending {
@@ -2326,47 +2564,120 @@ impl Notiz {
                     .push(ChatMessage::now(ChatRole::User, prompt));
                 self.tool_depth = 0;
                 self.persist_history(agent_id);
+                // Sending a new message re-pins the view to the bottom.
+                self.chat_at_bottom = true;
                 return Task::batch([scroll_chat_to_bottom(), self.fire_completion(agent_id)]);
             }
-            Message::ChatReplied(responder, result) => {
-                self.chat_sending = false;
-                self.chat_activity = None;
-                match result {
-                    Ok(completion) => {
-                        let reply = completion.content;
-                        let usage = completion.usage;
-                        // A tool call? Route reads to auto-run, writes to approval.
-                        if let Some(task) = self.handle_tool_reply(responder, &reply) {
-                            return task;
-                        }
-                        // If this agent may delegate and its whole reply is a
-                        // `@teammate …` handoff, run that teammate and fold its
-                        // answer back to this (lead) agent — do NOT also show the
-                        // raw `@teammate …` line as a chat bubble (that is what
-                        // caused the duplicate); the handoff chip stands in for it.
-                        let team = self.teammates_for(responder);
-                        if let Some((name, instruction)) =
-                            notiz_services::agents::parse_delegation(&reply, &team)
-                            && let Some(target) = self
-                                .agent_config
-                                .agents
-                                .iter()
-                                .find(|a| a.name.eq_ignore_ascii_case(&name))
-                                .map(|a| a.id)
-                        {
-                            return Task::batch([
-                                scroll_chat_to_bottom(),
-                                self.delegate_to(responder, target, instruction),
-                            ]);
-                        }
-                        let mut message = ChatMessage::now(ChatRole::Assistant, reply.clone());
-                        message.usage = usage;
-                        self.chat_messages.push(message);
-                        self.persist_history(responder);
-                        return scroll_chat_to_bottom();
+            Message::ChatStream(responder, event) => {
+                use notiz_services::agents::StreamEvent;
+                // Ignore late events for an agent whose chat is no longer open.
+                if self.chat_agent != Some(responder) {
+                    if matches!(event, StreamEvent::Done(_) | StreamEvent::Failed(_)) {
+                        self.streaming = None;
+                        self.chat_sending = false;
+                        self.chat_activity = None;
                     }
-                    Err(error) => self.status = error,
+                    return Task::none();
                 }
+                match event {
+                    StreamEvent::Delta(delta) => {
+                        let state = self.streaming.get_or_insert_with(|| StreamingReply {
+                            text: String::new(),
+                            bubble: None,
+                        });
+                        state.text.push_str(&delta);
+                        // Only show a live bubble once we're confident this is
+                        // prose, not a tool call (`{…}`) or handoff (`@name …`).
+                        // Until then we keep buffering invisibly.
+                        let looks_structured = {
+                            let trimmed = state.text.trim_start();
+                            trimmed.starts_with('{')
+                                || trimmed.starts_with('@')
+                                || trimmed.is_empty()
+                                || "[NO_UPDATE]".starts_with(trimmed)
+                                || trimmed.starts_with("[NO_UPDATE]")
+                        };
+                        if !looks_structured {
+                            match state.bubble {
+                                Some(index) => {
+                                    if let Some(message) = self.chat_messages.get_mut(index) {
+                                        message.content = state.text.clone();
+                                    }
+                                }
+                                None => {
+                                    self.chat_messages.push(ChatMessage::now(
+                                        ChatRole::Assistant,
+                                        state.text.clone(),
+                                    ));
+                                    state.bubble = Some(self.chat_messages.len() - 1);
+                                }
+                            }
+                            // Only follow the stream if the user is parked at
+                            // the bottom; if they've scrolled up to read, leave
+                            // their view alone.
+                            return self.follow_chat_if_pinned();
+                        }
+                        return Task::none();
+                    }
+                    StreamEvent::Done(completion) => {
+                        self.chat_sending = false;
+                        self.chat_activity = None;
+                        // Drop the live bubble; `apply_completion` re-adds the
+                        // final text (or routes it to a tool/handoff instead).
+                        if let Some(state) = self.streaming.take()
+                            && let Some(index) = state.bubble
+                            && index < self.chat_messages.len()
+                        {
+                            self.chat_messages.remove(index);
+                        }
+                        // Streamed text was already revealed, so skip the
+                        // typewriter effect on the final insert.
+                        return self.apply_completion(responder, completion, false);
+                    }
+                    StreamEvent::Failed(error) => {
+                        self.chat_sending = false;
+                        self.chat_activity = None;
+                        if let Some(state) = self.streaming.take()
+                            && let Some(index) = state.bubble
+                            && index < self.chat_messages.len()
+                        {
+                            self.chat_messages.remove(index);
+                        }
+                        self.status = error;
+                        return Task::none();
+                    }
+                }
+            }
+            Message::Compacted(agent_id, result) => {
+                self.compacting = false;
+                let Ok((summary, replaced)) = result else {
+                    // Summarization failed (e.g. endpoint down). The sliding
+                    // window still protects us; just skip this compaction.
+                    return Task::none();
+                };
+                // Only apply to the agent whose chat is still open, and never
+                // fold in turns that arrived after the summary was requested.
+                if self.chat_agent != Some(agent_id) || replaced > self.chat_messages.len() {
+                    return Task::none();
+                }
+                let summary_msg = ChatMessage {
+                    role: ChatRole::System,
+                    content: format!("{SUMMARY_MARKER} {summary}"),
+                    at: Some(chrono::Utc::now().timestamp()),
+                    usage: None,
+                };
+                // Non-destructive: keep every raw turn so the user can scroll
+                // back through the whole conversation. The summary is *inserted*
+                // as a divider at the compaction point; `build_context` uses the
+                // latest summary to keep what the model sees small, while the
+                // transcript on screen (and on disk) stays complete.
+                let at = replaced.min(self.chat_messages.len());
+                if at < self.chat_start {
+                    self.chat_start += 1;
+                }
+                self.chat_messages.insert(at, summary_msg);
+                self.persist_history(agent_id);
+                self.status = "Conversation compacted".into();
             }
             Message::TeammateReplied(result) => {
                 self.chat_sending = false;
@@ -2481,6 +2792,7 @@ impl Notiz {
             }
             Message::ClearChat => {
                 self.chat_messages.clear();
+                self.chat_start = chat_page_start(&self.chat_messages, self.chat_messages.len());
                 self.pending_tool = None;
                 self.chat_activity = None;
                 self.expanded_handoffs.clear();
@@ -2496,6 +2808,7 @@ impl Notiz {
                 self.chat_agent = Some(id);
                 self.agent_config.selected_agent = Some(id);
                 self.chat_messages = self.agent_memory.load_history(id);
+                self.chat_start = chat_page_start(&self.chat_messages, self.chat_messages.len());
                 self.agent_config_open = true;
                 return self.open_agent_editor(Some(id));
             }
@@ -2532,6 +2845,11 @@ impl Notiz {
                 let edit = action.is_edit();
                 self.agent_role.perform(action);
                 if edit && let Some(editor) = self.agent_editor.as_mut() {
+                    // Mirror the text into the draft on every edit so the role is
+                    // never lost if the panel closes or the agent switches before
+                    // an explicit Save (the role lives in `agent_role`, a single
+                    // shared editor that gets rebuilt on open).
+                    editor.role = self.agent_role.text();
                     editor.dirty = true;
                 }
             }
@@ -2539,6 +2857,9 @@ impl Notiz {
                 let provider = if let Some(editor) = self.agent_editor.as_mut() {
                     editor.provider_id = Some(option.id);
                     editor.models.clear();
+                    // Drop the old source's model so the refreshed list selects
+                    // this source's first model instead of keeping a stale id.
+                    editor.model.clear();
                     editor.loading_models = true;
                     editor.error = None;
                     editor.dirty = true;
@@ -2702,6 +3023,8 @@ impl Notiz {
                         .chat_agent
                         .map(|id| self.agent_memory.load_history(id))
                         .unwrap_or_default();
+                    self.chat_start =
+                        chat_page_start(&self.chat_messages, self.chat_messages.len());
                 }
                 self.agent_editor = None;
                 self.agent_config_open = false;
@@ -2712,8 +3035,10 @@ impl Notiz {
                 if self.agent_config_open {
                     return self.open_agent_editor(self.chat_agent);
                 }
-                // Keep the editor alive so the panel can slide out; the tick
-                // drops it once the animated width reaches zero.
+                // Closing: persist any unsaved draft before it slides away. The
+                // editor itself is kept alive so the panel can animate out; the
+                // tick drops it once the animated width reaches zero.
+                self.commit_dirty_editor();
             }
             Message::OpenNewAgent => self.new_agent = Some(NewAgentDraft::default()),
             Message::CancelNewAgent => self.new_agent = None,
@@ -2783,6 +3108,8 @@ impl Notiz {
                     self.chat_agent = Some(id);
                     self.agent_config.selected_agent = Some(id);
                     self.chat_messages.clear();
+                    self.chat_start =
+                        chat_page_start(&self.chat_messages, self.chat_messages.len());
                     self.agent_config_open = true;
                     let task = self.open_agent_editor(Some(id));
                     self.persist_agents();
@@ -2827,6 +3154,24 @@ impl Notiz {
                 self.agent_config.providers.retain(|p| p.id != id);
                 self.source_editor = None;
                 self.persist_agents();
+            }
+            Message::UnloadSource(id) => {
+                if let Some(provider) = self.agent_config.provider(id).cloned() {
+                    let name = provider.name.clone();
+                    self.status = format!("Unloading {name}…");
+                    return Task::perform(
+                        notiz_services::agents::unload_model(provider),
+                        move |result| {
+                            Message::SourceUnloaded(name.clone(), result.map_err(|e| e.to_string()))
+                        },
+                    );
+                }
+            }
+            Message::SourceUnloaded(name, result) => {
+                self.status = match result {
+                    Ok(()) => format!("{name}: model unloaded, RAM freed"),
+                    Err(error) => format!("{name}: unload failed — {error}"),
+                };
             }
             Message::SourceField(field) => {
                 if let Some(editor) = self.source_editor.as_mut() {
@@ -2875,6 +3220,47 @@ impl Notiz {
             Message::SettingsTab(tab) => {
                 self.settings_tab = tab;
                 self.source_editor = None;
+                // Auto-fetch the voice model list the first time the tab opens.
+                if tab == SettingsTab::Voice
+                    && self.voice_models.options().is_empty()
+                    && !self.voice_loading_models
+                {
+                    return self.update(Message::VoiceFetchModels);
+                }
+            }
+            Message::DictationBaseUrl(value) => {
+                self.agent_config.dictation.base_url = value;
+                self.persist_agents();
+            }
+            Message::DictationModel(value) => {
+                self.agent_config.dictation.model = value;
+                self.persist_agents();
+            }
+            Message::DictationLoadToggle(on) => {
+                self.agent_config.dictation.load_model = on;
+                self.persist_agents();
+            }
+            Message::VoiceFetchModels => {
+                self.voice_loading_models = true;
+                let provider = notiz_services::agents::Provider {
+                    id: Uuid::nil(),
+                    name: "Voice".to_owned(),
+                    base_url: self.agent_config.dictation.base_url.clone(),
+                    credential: Credential::None,
+                };
+                return Task::perform(notiz_services::agents::list_models(provider), |result| {
+                    Message::VoiceModelsFetched(result.map_err(|error| error.to_string()))
+                });
+            }
+            Message::VoiceModelsFetched(result) => {
+                self.voice_loading_models = false;
+                match result {
+                    Ok(models) => {
+                        self.voice_models = combo_box::State::new(models);
+                        self.status = "Models loaded".into();
+                    }
+                    Err(error) => self.status = error,
+                }
             }
             Message::TogglePlugin(id, on) => {
                 self.agent_config.plugin_mut(&id).enabled = on;
@@ -2997,6 +3383,7 @@ impl Notiz {
             .rev()
             .find(|m| {
                 m.role == ChatRole::Assistant
+                    && !is_silent_reply(&m.content)
                     && notiz_services::agents::parse_tool_call(&m.content).is_none()
             })
             .map(|m| plain_preview(&m.content))
@@ -3049,6 +3436,77 @@ impl Notiz {
         Some(block)
     }
 
+    /// Scrolls the chat to the bottom only when the view is pinned there,
+    /// so streaming deltas never yank a user who scrolled up to read.
+    fn follow_chat_if_pinned(&self) -> Task<Message> {
+        if self.chat_at_bottom {
+            scroll_chat_to_bottom()
+        } else {
+            Task::none()
+        }
+    }
+
+    /// Applies a finished assistant reply (from either a streaming or
+    /// non-streaming completion): routes tool calls to approval/auto-run,
+    /// `@teammate` handoffs to delegation, or otherwise appends the reply as a
+    /// chat bubble. `typewriter` reveals the bubble char-by-char — on for
+    /// non-streamed replies, off for streamed ones (already shown live).
+    fn apply_completion(
+        &mut self,
+        responder: Uuid,
+        completion: notiz_services::agents::Completion,
+        typewriter: bool,
+    ) -> Task<Message> {
+        let reply = completion.content;
+        let usage = completion.usage;
+        if is_silent_reply(&reply) {
+            // Keep accounting/history, but never render a placeholder, animate,
+            // scroll, or notify for a routine that has nothing to report.
+            let mut message = ChatMessage::now(ChatRole::Assistant, "[NO_UPDATE]");
+            message.usage = usage;
+            self.chat_messages.push(message);
+            self.persist_history(responder);
+            return Task::none();
+        }
+        // A tool call? Route reads to auto-run, writes to approval.
+        if let Some(task) = self.handle_tool_reply(responder, &reply) {
+            return task;
+        }
+        // If this agent may delegate and its whole reply is a `@teammate …`
+        // handoff, run that teammate and fold its answer back to this (lead)
+        // agent — do NOT also show the raw `@teammate …` line as a chat bubble
+        // (that caused the duplicate); the handoff chip stands in for it.
+        let team = self.teammates_for(responder);
+        if let Some((name, instruction)) = notiz_services::agents::parse_delegation(&reply, &team)
+            && let Some(target) = self
+                .agent_config
+                .agents
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(&name))
+                .map(|a| a.id)
+        {
+            return Task::batch([
+                scroll_chat_to_bottom(),
+                self.delegate_to(responder, target, instruction),
+            ]);
+        }
+        let mut message = ChatMessage::now(ChatRole::Assistant, reply.clone());
+        message.usage = usage;
+        self.chat_messages.push(message);
+        // Reveal the reply with a typewriter effect (ChatGPT-style), but skip
+        // very short replies (laggy) and streamed ones (already shown live).
+        let total = reply.chars().count();
+        if typewriter && total > 12 {
+            self.typing = Some(Typing {
+                index: self.chat_messages.len() - 1,
+                shown: 0.0,
+                total,
+            });
+        }
+        self.persist_history(responder);
+        Task::batch([self.follow_chat_if_pinned(), self.maybe_compact(responder)])
+    }
+
     /// Builds the full message list (system prompt + tools + transcript) and
     /// fires a completion for `agent_id`, setting the "thinking" state.
     fn fire_completion(&mut self, agent_id: Uuid) -> Task<Message> {
@@ -3066,6 +3524,8 @@ impl Notiz {
         };
         let team = self.teammates_for(agent_id);
         self.chat_sending = true;
+        // Restart the chat clock so the thinking indicator fades in from zero.
+        self.chat_anim = 0;
 
         let mut messages = Vec::new();
         if let Some(mut system) =
@@ -3100,11 +3560,109 @@ impl Notiz {
                 usage: None,
             });
         }
-        messages.extend(self.chat_messages.iter().cloned());
+        // Tool results are injected as User turns; look past them to determine
+        // whether this completion still belongs to a scheduled run.
+        let routine_run = self
+            .chat_messages
+            .iter()
+            .rev()
+            .find(|message| message.role == ChatRole::User && !message.content.starts_with("[tool"))
+            .is_some_and(|message| message.content.starts_with("[routine:"));
+        if routine_run {
+            messages.push(ChatMessage::now(
+                ChatRole::System,
+                "This is an automated routine. If there are no new relevant findings or actions, \
+                 reply with exactly [NO_UPDATE] and do not call notify. Never send an empty note, \
+                 a placeholder, or a message saying there is nothing new. If a tool fails, \
+                 report the failure honestly; do not treat it as an empty result.",
+            ));
+        }
+        messages.extend(build_context(&self.chat_messages, &messages));
         let model = agent.model.clone();
+        // Reset any previous streaming state before a new reply begins.
+        self.streaming = None;
+        Task::run(
+            notiz_services::agents::complete_stream(provider, model, messages),
+            move |event| Message::ChatStream(agent_id, event),
+        )
+    }
+
+    /// Starts a background compaction when the turns since the last summary have
+    /// grown past [`COMPACT_CHAR_THRESHOLD`], keeping the most recent
+    /// [`COMPACT_KEEP_RECENT`] turns verbatim. Returns `Task::none()` when no
+    /// compaction is needed or one is already running. The summary is produced
+    /// by the agent's own model/provider so it stays fully local when the agent
+    /// is local.
+    fn maybe_compact(&mut self, agent_id: Uuid) -> Task<Message> {
+        if self.compacting {
+            return Task::none();
+        }
+        // Count turns after the last stored summary.
+        let start = self
+            .chat_messages
+            .iter()
+            .rposition(is_summary)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let active = &self.chat_messages[start..];
+        let size: usize = active.iter().map(|m| m.content.len()).sum();
+        if size < COMPACT_CHAR_THRESHOLD || active.len() <= COMPACT_KEEP_RECENT + 1 {
+            return Task::none();
+        }
+        let Some(agent) = self.agent_config.agent(agent_id).cloned() else {
+            return Task::none();
+        };
+        let Some(provider) = self.agent_config.provider(agent.provider_id).cloned() else {
+            return Task::none();
+        };
+        // Fold the turns since the previous summary up to (but excluding) the
+        // recent tail. `replaced` is the absolute index where the new summary
+        // divider is inserted (kept non-destructively alongside the raw turns).
+        let keep_from = self.chat_messages.len() - COMPACT_KEEP_RECENT;
+        let to_summarize = &self.chat_messages[start..keep_from];
+        let prior_summary = self
+            .chat_messages
+            .iter()
+            .rposition(is_summary)
+            .map(|i| summary_text(&self.chat_messages[i]))
+            .unwrap_or_default();
+        let transcript = render_transcript(to_summarize);
+        let replaced = keep_from;
+
+        self.compacting = true;
+        let model = agent.model.clone();
+        let mut user = String::new();
+        if !prior_summary.is_empty() {
+            user.push_str("Previous summary:\n");
+            user.push_str(&prior_summary);
+            user.push_str("\n\n");
+        }
+        user.push_str("Conversation to compress:\n");
+        user.push_str(&transcript);
+        let messages = vec![
+            ChatMessage {
+                role: ChatRole::System,
+                content: SUMMARIZE_INSTRUCTION.to_owned(),
+                at: None,
+                usage: None,
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: user,
+                at: None,
+                usage: None,
+            },
+        ];
         Task::perform(
             notiz_services::agents::complete(provider, model, messages),
-            move |result| Message::ChatReplied(agent_id, result.map_err(|error| error.to_string())),
+            move |result| {
+                Message::Compacted(
+                    agent_id,
+                    result
+                        .map(|completion| (completion.content.trim().to_owned(), replaced))
+                        .map_err(|error| error.to_string()),
+                )
+            },
         )
     }
 
@@ -3125,7 +3683,16 @@ impl Notiz {
                 accounts.extend(state.accounts.iter().map(|account| account.label.clone()));
             }
         }
-        notiz_services::agents::tools_prompt(&tools, &accounts)
+        // The agent's existing routines, so the model updates one by reusing its
+        // title instead of creating a duplicate.
+        let routines: Vec<(String, String)> = self
+            .agent_config
+            .routines
+            .iter()
+            .filter(|r| r.agent_id == agent.id)
+            .map(|r| (r.title.clone(), r.cadence_label()))
+            .collect();
+        notiz_services::agents::tools_prompt(&tools, &accounts, &routines)
     }
 
     /// Inspects a model reply for a tool call. Returns a task when a tool is
@@ -3141,6 +3708,47 @@ impl Notiz {
             usage: None,
         });
         self.persist_history(agent_id);
+
+        // `notify` is a built-in, always-available read tool: it shows a desktop
+        // notification badged with this agent's face, then continues the loop.
+        if call.tool == "notify" {
+            let title = {
+                let t = call.arg("title");
+                if t.is_empty() { call.arg("summary") } else { t }
+            };
+            let message = {
+                let m = call.arg("message");
+                if m.is_empty() { call.arg("body") } else { m }
+            };
+            let (name, icon, color) = self
+                .agent_config
+                .agent(agent_id)
+                .map(|a| (a.name.clone(), a.icon.clone(), a.color.clone()))
+                .unwrap_or_else(|| ("Agent".to_owned(), "0".to_owned(), String::new()));
+            let summary = if title.is_empty() {
+                name.clone()
+            } else {
+                title.to_owned()
+            };
+            let body = message.to_owned();
+            self.tool_depth += 1;
+            if self.tool_depth > 6 {
+                self.chat_sending = false;
+                return Some(Task::none());
+            }
+            return Some(Task::perform(
+                async move {
+                    notiz_services::notify::notify_agent(&name, &icon, &color, &summary, &body)
+                        .await
+                },
+                move |result| {
+                    Message::ToolFinished(
+                        agent_id,
+                        result.map(|()| "Notification shown.".to_owned()),
+                    )
+                },
+            ));
+        }
 
         // `schedule_routine` is a built-in (not a plugin) write tool: it saves a
         // recurring prompt. Show the approval card and let ApproveTool persist it.
@@ -3266,6 +3874,7 @@ impl Notiz {
             }
         };
         let prompt = pending.call.arg("prompt").trim().to_owned();
+        let daily_hours = parse_daily_hours(pending.call.arg("daily_hours"));
         let every_minutes = pending
             .call
             .arg("every_minutes")
@@ -3274,23 +3883,45 @@ impl Notiz {
             .unwrap_or(1440)
             .max(1);
         let now = chrono::Utc::now().timestamp();
-        let routine = notiz_services::agents::Routine {
+        // Build a scratch routine so we can compute the first run from whichever
+        // schedule (fixed times or interval) the model chose.
+        let seed = notiz_services::agents::Routine {
             id: Uuid::new_v4(),
             agent_id: pending.agent_id,
             title: title.clone(),
-            prompt,
+            prompt: prompt.clone(),
             every_minutes,
+            daily_hours: daily_hours.clone(),
             enabled: true,
-            next_run: now + every_minutes * 60,
+            next_run: 0,
         };
-        self.agent_config.routines.push(routine);
+        let first_run = seed.next_slot_after(now);
+        let cadence = seed.cadence_label();
+        // Upsert: if this agent already has a routine with the same title
+        // (case-insensitive), update it in place so "change it to every 2 hours"
+        // edits the existing routine instead of spawning a duplicate.
+        let existing = self
+            .agent_config
+            .routines
+            .iter_mut()
+            .find(|r| r.agent_id == pending.agent_id && r.title.eq_ignore_ascii_case(&title));
+        let updated = if let Some(routine) = existing {
+            routine.prompt = prompt;
+            routine.every_minutes = every_minutes;
+            routine.daily_hours = daily_hours;
+            routine.enabled = true;
+            routine.next_run = first_run;
+            true
+        } else {
+            self.agent_config.routines.push(seed);
+            false
+        };
         self.persist_agents();
         // Feed a confirmation back so the agent closes the loop in prose.
+        let verb = if updated { "updated" } else { "saved" };
         self.chat_messages.push(ChatMessage {
             role: ChatRole::User,
-            content: format!(
-                "[tool result]\nRoutine '{title}' saved; it will run every {every_minutes} minute(s)."
-            ),
+            content: format!("[tool result]\nRoutine '{title}' {verb}; it runs {cadence}."),
             at: None,
             usage: None,
         });
@@ -3340,6 +3971,7 @@ impl Notiz {
         }
         if self.chat_agent != Some(agent_id) {
             self.chat_messages = self.agent_memory.load_history(agent_id);
+            self.chat_start = chat_page_start(&self.chat_messages, self.chat_messages.len());
             self.chat_agent = Some(agent_id);
             self.agent_config.selected_agent = Some(agent_id);
         }
@@ -3542,6 +4174,9 @@ impl Notiz {
     /// the multiline editor, resets the model combo box, and kicks off a model
     /// fetch so the dropdown autocompletes without a manual button.
     fn open_agent_editor(&mut self, id: Option<Uuid>) -> Task<Message> {
+        // Don't lose unsaved edits (e.g. the function/role) when the panel is
+        // re-opened or the user switches agents: commit any dirty draft first.
+        self.commit_dirty_editor();
         let editor = self.build_agent_editor(id);
         self.agent_role = text_editor::Content::with_text(&editor.role);
         self.model_options = combo_box::State::new(Vec::new());
@@ -3605,6 +4240,29 @@ impl Notiz {
                 dirty: true,
             }
         }
+    }
+
+    /// Commits the current agent editor draft to the config if it has unsaved
+    /// edits, then persists. Keeps the editor in place (so the panel can still
+    /// animate out) — only mirrors its fields into the config and clears dirty.
+    /// Used before the editor is replaced or dropped so an in-progress
+    /// role/function (or any field) is never silently lost.
+    fn commit_dirty_editor(&mut self) {
+        let should = self
+            .agent_editor
+            .as_ref()
+            .is_some_and(|editor| editor.dirty && editor.id.is_some());
+        if !should {
+            return;
+        }
+        if let Some(editor) = self.agent_editor.as_mut() {
+            editor.role = self.agent_role.text();
+            editor.dirty = false;
+        }
+        // Clone the up-to-date draft to write back without consuming it.
+        let snapshot = self.agent_editor.clone().unwrap();
+        self.commit_agent_editor(snapshot);
+        self.persist_agents();
     }
 
     /// Writes the editor draft back into the config. The source (provider) is
@@ -3843,23 +4501,31 @@ impl Notiz {
     /// Full-window Agents area: a slim rail of agent avatars, a centered chat,
     /// and an optional right config panel for the active agent.
     fn agents_view(&self) -> Element<'_, Message> {
-        let mut layout = row![self.agents_rail(), self.chat_panel()]
+        let row_layout = row![self.agents_rail(), self.chat_panel()]
             .width(Fill)
             .height(Fill);
-        // Slide the config panel in/out: render it while the animated width is
-        // meaningful, clipped to that width so it reveals smoothly.
-        if self.agent_config_width > 1.0
+        // Slide the config panel in/out as a rigid drawer: it keeps its full
+        // INSPECTOR_WIDTH (text laid out once, never reflowing) and is pinned at
+        // `window_width - agent_config_width`, so it translates in from the right
+        // edge as one block — a plain slide, with no clip/wipe on the text.
+        let base: Element<'_, Message> = if self.agent_config_width > 1.0
             && self.chat_agent.is_some()
             && let Some(editor) = &self.agent_editor
         {
-            layout = layout.push(
-                container(self.agent_config_panel(editor))
-                    .width(self.agent_config_width)
-                    .height(Fill)
-                    .clip(true),
-            );
-        }
-        let base: Element<'_, Message> = layout.into();
+            // Reserve the drawer's animated width in the row so the chat shrinks
+            // as it opens, then overlay the real panel at full INSPECTOR_WIDTH,
+            // pinned to the right edge so it translates in as one rigid block.
+            let row_with_gap = row_layout.push(Space::new().width(self.agent_config_width));
+            let drawer_x = self.view_width() - self.agent_config_width;
+            let drawer = pin(container(self.agent_config_panel(editor))
+                .width(INSPECTOR_WIDTH)
+                .height(Fill))
+            .x(drawer_x)
+            .y(0.0);
+            stack![row_with_gap, drawer].width(Fill).height(Fill).into()
+        } else {
+            row_layout.into()
+        };
         if let Some(action) = &self.confirm {
             let backdrop =
                 mouse_area(container(Space::new()).width(Fill).height(Fill).style(|_| {
@@ -3887,11 +4553,18 @@ impl Notiz {
             let overlay = pin(opaque(self.agent_context_menu(id))).x(x).y(y);
             return stack![base, backdrop, overlay].into();
         }
-        if let Some((id, x, y)) = self.routine_menu {
+        if let Some((id, _x, y)) = self.routine_menu {
             let backdrop = mouse_area(container(Space::new()).width(Fill).height(Fill))
                 .on_press(Message::CloseOverlay)
                 .on_right_press(Message::CloseOverlay);
-            let x = x.clamp(8.0, 1120.0);
+            // Routines live in the right config panel, where the global cursor
+            // reading is unreliable (it's captured by the panel). Anchor the menu
+            // to the panel's left edge instead, using the cursor's Y (which is
+            // correct) for the vertical position.
+            const MENU_WIDTH: f32 = 190.0;
+            let view_width = self.view_width();
+            let panel_left = (view_width - self.agent_config_width).max(0.0);
+            let x = (panel_left - MENU_WIDTH - 6.0).clamp(8.0, view_width - MENU_WIDTH - 8.0);
             let y = y.clamp(8.0, 720.0);
             let overlay = pin(opaque(self.routine_context_menu(id))).x(x).y(y);
             return stack![base, backdrop, overlay].into();
@@ -3953,7 +4626,7 @@ impl Notiz {
         if let Some(agent) = self.agent_config.primary() {
             let accent = agent_color(&agent.color);
             let selected = self.chat_agent == Some(agent.id);
-            let face = agent_face::face(agent_face::seed_from(&agent.icon), accent, 84.0);
+            let face = agent_face::face(agent_face::seed_from(&agent.icon), accent, 68.0);
             let badge = container(
                 container(lucide_icon("\u{E33F}").size(11).color(on_accent(accent)))
                     .width(24)
@@ -3962,23 +4635,26 @@ impl Notiz {
                     .center_y(24)
                     .style(move |_| theme::badge(accent)),
             )
-            .width(92)
-            .height(92)
+            .width(76)
+            .height(76)
             .align_x(iced::alignment::Horizontal::Right)
             .align_y(iced::alignment::Vertical::Bottom);
             let avatar = stack![
                 container(face)
-                    .width(92)
-                    .height(92)
-                    .center_x(92)
-                    .center_y(92),
+                    .width(76)
+                    .height(76)
+                    .center_x(76)
+                    .center_y(76),
                 badge
             ];
             let hero = button(
                 column![
                     avatar,
-                    text(agent.name.clone()).size(15).color(TEXT),
-                    text("Lead agent").size(11).color(DIM),
+                    text(agent.name.clone())
+                        .size(16)
+                        .font(UI_FONT_MEDIUM)
+                        .color(TEXT),
+                    text("Lead agent").size(12).color(MUTED),
                 ]
                 .spacing(5)
                 .width(Fill)
@@ -4081,20 +4757,20 @@ impl Notiz {
         .width(34)
         .height(34);
         let preview = self.agent_preview(agent.id);
-        let mut titled =
-            column![
-                text(agent.name.clone())
-                    .size(13)
-                    .color(if selected { TEXT } else { MUTED }),
-            ]
-            .spacing(2)
-            .width(Fill)
-            .clip(true);
+        let mut titled = column![
+            text(agent.name.clone())
+                .size(15)
+                .font(UI_FONT_MEDIUM)
+                .color(TEXT),
+        ]
+        .spacing(2)
+        .width(Fill)
+        .clip(true);
         if !preview.is_empty() {
             titled = titled.push(
                 text(preview)
-                    .size(11)
-                    .color(DIM)
+                    .size(12)
+                    .color(MUTED)
                     .wrapping(iced::widget::text::Wrapping::None),
             );
         }
@@ -4123,38 +4799,92 @@ impl Notiz {
         let mut prompt = 0u64;
         let mut completion = 0u64;
         let mut cached = 0u64;
+        // The context-window fill and decoding speed are point-in-time values,
+        // so take the most recent call that reported them (local backends do;
+        // cloud ones don't).
+        let mut context_used: Option<f32> = None;
+        let mut tps: Option<f32> = None;
         for message in &self.chat_messages {
             if let Some(usage) = message.usage {
                 prompt += usage.prompt_tokens as u64;
                 completion += usage.completion_tokens as u64;
                 cached += usage.cached_tokens as u64;
+                if let Some(frac) = usage.context_used {
+                    context_used = Some(frac);
+                }
+                if let Some(speed) = usage.decoding_tps {
+                    tps = Some(speed);
+                }
             }
         }
         let total = prompt + completion;
         if total == 0 {
             return Space::new().width(0).into();
         }
-        let badge = container(
+        // Left cluster: a hash glyph + the running total, the headline number.
+        let mut badge_row = row![
+            lucide_icon("\u{E097}").size(12).color(INDIGO),
+            text(compact_count(total)).size(12).color(TEXT),
+        ]
+        .spacing(5)
+        .align_y(iced::Alignment::Center);
+        // Split the total into prompt (down into the model) and completion (up
+        // out of it) so the shape of the conversation is legible at a glance.
+        badge_row = badge_row.push(usage_divider());
+        badge_row = badge_row.push(
             row![
-                lucide_icon("\u{E097}").size(12).color(DIM),
-                text(compact_count(total)).size(11).color(MUTED),
+                lucide_icon("\u{E04A}").size(11).color(DIM), // arrow-up (in)
+                text(compact_count(prompt)).size(11).color(MUTED),
+                lucide_icon("\u{E042}").size(11).color(DIM), // arrow-down (out)
+                text(compact_count(completion)).size(11).color(MUTED),
             ]
-            .spacing(5)
+            .spacing(3)
             .align_y(iced::Alignment::Center),
-        )
-        .padding([5, 9])
-        .style(|_| theme::panel(SURFACE, BORDER, 9.0));
+        );
+        // A local model exposes how full its context window is; draw it as a
+        // small meter plus the percentage, colored by headroom.
+        if let Some(frac) = context_used {
+            let frac = frac.clamp(0.0, 1.0);
+            let pct = (frac * 100.0).round() as u32;
+            let color = if frac >= 0.9 {
+                DANGER
+            } else if frac >= 0.7 {
+                INDIGO
+            } else {
+                SUCCESS
+            };
+            badge_row = badge_row.push(usage_divider());
+            badge_row = badge_row.push(context_meter(frac, color));
+            badge_row = badge_row.push(text(format!("{pct}%")).size(11).color(color));
+        }
+        // Local backends also report decoding speed; show it when present.
+        if let Some(speed) = tps {
+            badge_row = badge_row.push(usage_divider());
+            badge_row = badge_row.push(text(format!("{speed:.0} tok/s")).size(11).color(SUCCESS));
+        }
+        let badge = container(badge_row)
+            .padding([5, 10])
+            .style(|_| theme::panel(SURFACE, BORDER, 9.0));
         let mut detail = format!(
             "Session usage · {} tokens\n{} in / {} out",
             total, prompt, completion
         );
         if cached > 0 {
-            detail.push_str(&format!("\n{cached} in cached (discounted)"));
+            detail.push_str(&format!("\n{cached} in served from cache (discounted)"));
+        }
+        if let Some(frac) = context_used {
+            detail.push_str(&format!(
+                "\n{}% of the model's context window used",
+                (frac * 100.0).round() as u32
+            ));
+        }
+        if let Some(speed) = tps {
+            detail.push_str(&format!("\n{speed:.1} tokens/second"));
         }
         tooltip(
             badge,
             container(text(detail).size(11).color(TEXT))
-                .padding([5, 9])
+                .padding([6, 10])
                 .style(|_| theme::panel(SURFACE, BORDER, 8.0)),
             tooltip::Position::Bottom,
         )
@@ -4249,8 +4979,36 @@ impl Notiz {
         }
         // Render visible messages, inserting a centered date separator whenever
         // the day changes (WhatsApp-style); each bubble carries its own time.
+        // The oldest loaded turn stays anchored while new messages arrive.
+        // Count visible items rather than hidden tool traffic when paging back.
+        let start = self.chat_start.min(self.chat_messages.len());
+        let earlier = self.chat_messages[..start]
+            .iter()
+            .filter(|m| is_chat_item(m))
+            .count();
+        if earlier > 0 {
+            log = log.push(
+                container(
+                    button(
+                        row![
+                            lucide_icon("\u{E040}").size(12).color(MUTED), // arrow-up
+                            text(format!("Load earlier messages ({earlier})"))
+                                .size(12)
+                                .color(MUTED),
+                        ]
+                        .spacing(7)
+                        .align_y(iced::Alignment::Center),
+                    )
+                    .on_press(Message::ChatRevealOlder)
+                    .padding([6, 14])
+                    .style(theme::ghost_button),
+                )
+                .center_x(Fill)
+                .padding([4, 0]),
+            );
+        }
         let mut last_day: Option<String> = None;
-        for (index, message) in self.chat_messages.iter().enumerate() {
+        for (index, message) in self.chat_messages.iter().enumerate().skip(start) {
             // A handoff to a teammate renders as a centered, expandable chip
             // (not the raw "[handoff …]" text, and not a user bubble).
             if let Some(instruction) = handoff_instruction(message) {
@@ -4262,12 +5020,19 @@ impl Notiz {
             // clear this turn came from another agent (not the user).
             if let Some((caller, instruction)) = called_by(message) {
                 log = log.push(self.called_by_chip(&caller));
-                log = log.push(self.chat_bubble(&ChatMessage {
-                    role: ChatRole::User,
-                    content: instruction,
-                    at: message.at,
-                    usage: None,
-                }));
+                log = log.push(self.chat_bubble(
+                    index,
+                    &ChatMessage {
+                        role: ChatRole::User,
+                        content: instruction,
+                        at: message.at,
+                        usage: None,
+                    },
+                ));
+                continue;
+            }
+            if is_summary(message) {
+                log = log.push(self.summary_chip(index, &summary_text(message)));
                 continue;
             }
             if is_internal_message(message) {
@@ -4280,12 +5045,18 @@ impl Notiz {
                     last_day = Some(day);
                 }
             }
-            log = log.push(self.chat_bubble(message));
+            log = log.push(self.chat_bubble(index, message));
         }
         if let Some(pending) = &self.pending_tool {
             log = log.push(self.approval_card(pending));
         }
-        if self.chat_sending {
+        // Show the "thinking" bubble while a reply is in flight, but hide it
+        // once a streamed reply has started rendering its own live bubble.
+        let streaming_visible = self
+            .streaming
+            .as_ref()
+            .is_some_and(|state| state.bubble.is_some());
+        if self.chat_sending && !streaming_visible {
             log = log.push(self.thinking_bubble(active));
         }
         // Center the conversation column with a comfortable max width.
@@ -4303,15 +5074,51 @@ impl Notiz {
         if can_send {
             input = input.on_submit(Message::SendChat);
         }
-        let mut send = button(lucide_icon("\u{E102}").size(15))
+        let mut send = button(lucide_icon("\u{E04A}").size(15)) // arrow-up (send)
             .padding([10, 14])
             .style(theme::primary_button);
         if can_send {
             send = send.on_press(Message::SendChat);
         }
+        // Voice dictation: mic glyph normally, a "stop" dot while recording.
+        let recording = self.dictation.is_some();
+        let mic_glyph = if recording { "\u{E083}" } else { "\u{E118}" }; // circle-stop / mic
+        let mic_color = if recording {
+            DANGER
+        } else if self.transcribing {
+            MUTED
+        } else {
+            TEXT
+        };
+        let mut mic = button(lucide_icon(mic_glyph).size(15).color(mic_color))
+            .padding([10, 13])
+            .style(theme::ghost_icon_button);
+        if !self.transcribing {
+            mic = mic.on_press(Message::ToggleDictation);
+        }
+        // While recording, replace the text field with an animated level meter
+        // so it's obvious the mic is live; otherwise show the normal input.
+        let input_area: Element<'_, Message> = if recording {
+            self.recording_indicator()
+        } else if self.transcribing {
+            container(
+                row![
+                    lucide_icon("\u{E097}").size(14).color(MUTED),
+                    text("Transcribing…").size(15).color(MUTED),
+                ]
+                .spacing(9)
+                .align_y(iced::Alignment::Center),
+            )
+            .padding([12, 18])
+            .width(Fill)
+            .style(theme::pill_input_container)
+            .into()
+        } else {
+            input.into()
+        };
         let composer = container(
             container(
-                row![input, send]
+                row![input_area, mic, send]
                     .spacing(8)
                     .align_y(iced::Alignment::Center),
             )
@@ -4326,6 +5133,7 @@ impl Notiz {
             scrollable(centered_log)
                 .id(chat_scroll_id())
                 .height(Fill)
+                .on_scroll(|viewport| Message::ChatScrolled(viewport.relative_offset().y))
                 .style(theme::scrollbar),
             composer
         ])
@@ -4333,6 +5141,31 @@ impl Notiz {
         .height(Fill)
         .style(|_| theme::panel(BACKGROUND, Color::TRANSPARENT, 0.0))
         .into()
+    }
+
+    /// A live recording meter shown in the composer while the mic is capturing:
+    /// a row of bars whose heights ripple, plus a "Recording…" label. Driven by
+    /// `chat_anim`, which ticks while `dictation.is_some()`.
+    fn recording_indicator(&self) -> Element<'_, Message> {
+        let phase = self.chat_anim as f32 * (std::f32::consts::TAU / 55.0);
+        let mut bars = row![].spacing(3).align_y(iced::Alignment::Center);
+        for i in 0..7 {
+            let wave = (phase - i as f32 * 0.7).sin();
+            // Map sine (-1..1) → bar height (6..20) so the meter "breathes".
+            let height = 6.0 + (wave + 1.0) / 2.0 * 14.0;
+            bars = bars.push(
+                container(Space::new().width(3).height(height))
+                    .style(|_| theme::panel(DANGER, Color::TRANSPARENT, 2.0)),
+            );
+        }
+        let content = row![bars, text("Recording… tap to stop").size(14).color(MUTED)]
+            .spacing(12)
+            .align_y(iced::Alignment::Center);
+        container(content)
+            .padding([10, 18])
+            .width(Fill)
+            .style(theme::pill_input_container)
+            .into()
     }
 
     /// A small centered "called by <lead>" chip shown above an inbound
@@ -4446,7 +5279,43 @@ impl Notiz {
         .into()
     }
 
-    fn chat_bubble(&self, message: &ChatMessage) -> Element<'_, Message> {
+    /// A centered, collapsible chip marking where older turns were folded into a
+    /// running summary by auto-compaction. Collapsed it reads "Conversation
+    /// compacted"; expanded it shows the summary text. Reuses the handoff
+    /// expand/collapse state keyed by chat-log position.
+    fn summary_chip(&self, index: usize, summary: &str) -> Element<'_, Message> {
+        let expanded = self.expanded_handoffs.contains(&index);
+        let caret = if expanded { "\u{E13A}" } else { "\u{E13C}" }; // chevron down/right
+        let header = row![
+            lucide_icon("\u{E529}").size(12).color(DIM), // layers = folded turns
+            text("Conversation compacted").size(11).color(MUTED),
+            lucide_icon(caret).size(12).color(DIM),
+        ]
+        .spacing(7)
+        .align_y(iced::Alignment::Center);
+
+        let mut inner = column![
+            button(header)
+                .on_press(Message::ToggleHandoff(index))
+                .padding([4, 10])
+                .style(theme::ghost_button)
+        ]
+        .spacing(6)
+        .align_x(iced::Alignment::Center);
+
+        if expanded {
+            inner = inner.push(
+                container(text(summary.to_owned()).size(12).color(MUTED))
+                    .padding([8, 12])
+                    .max_width(560.0)
+                    .style(|_| theme::panel(SURFACE, BORDER, 10.0)),
+            );
+        }
+
+        container(inner).center_x(Fill).padding([2, 0]).into()
+    }
+
+    fn chat_bubble(&self, index: usize, message: &ChatMessage) -> Element<'_, Message> {
         let user = message.role == ChatRole::User;
         // A small HH:MM caption under each bubble, aligned to the bubble side.
         let time_caption = message
@@ -4471,6 +5340,20 @@ impl Notiz {
                 stack = stack.push(caption);
             }
             return row![Space::new().width(Fill), stack].width(Fill).into();
+        }
+        // While this reply is being "typed" (latest assistant turn), reveal a
+        // growing prefix as plain text with a caret, so partial Markdown doesn't
+        // flicker as syntax. Once complete, fall through to the Markdown render.
+        if let Some(typing) = self.typing.filter(|t| t.index == index) {
+            let shown = (typing.shown as usize).min(typing.total);
+            let partial: String = message.content.chars().take(shown).collect();
+            let body = text(format!("{partial}▌")).size(15).color(TEXT);
+            let bubble = container(body)
+                .padding([11, 15])
+                .width(Fill)
+                .max_width(740.0)
+                .style(move |_| theme::panel(SURFACE, BORDER, 14.0));
+            return row![bubble, Space::new().width(Fill)].width(Fill).into();
         }
         // Agent replies are Markdown: render bold/links/lists/tables instead of
         // showing the raw syntax. Reuses the note preview's selectable renderer.
@@ -4507,12 +5390,17 @@ impl Notiz {
         stack.into()
     }
 
-    /// A left-aligned bubble with the agent face and animated dots shown while
-    /// a reply is in flight (also reused for tool activity later).
+    /// A left-aligned "thinking" indicator shown while a reply is in flight:
+    /// the agent face plus pulsing dots (and a tool-activity label when running).
+    /// No bubble background — it floats in the conversation like grok's, and the
+    /// whole thing fades in over the first few frames so it never just pops.
     fn thinking_bubble<'a>(&self, agent: Option<&'a Agent>) -> Element<'a, Message> {
-        // Three dots whose brightness pulses smoothly in a travelling wave,
-        // rather than snapping on/off — much calmer to watch. `chat_anim` ticks
-        // at ~120Hz; a full wave takes ~1.4s.
+        // Ease-in opacity from the reset chat clock: ~0→1 over the first ~18
+        // frames (~0.3s at 60fps-equivalent), so the indicator appears gently.
+        let fade = (self.chat_anim as f32 / 18.0).clamp(0.0, 1.0);
+        let fade = fade * fade * (3.0 - 2.0 * fade); // smoothstep
+        // Dots whose brightness pulses in a travelling wave, scaled by the
+        // fade so they rise in with the rest. `chat_anim` ticks at ~120Hz.
         let phase = self.chat_anim as f32 * (std::f32::consts::TAU / 170.0);
         let mut dots = row![].spacing(5).align_y(iced::Alignment::Center);
         for i in 0..3 {
@@ -4520,7 +5408,7 @@ impl Notiz {
             let wave = (phase - i as f32 * (std::f32::consts::TAU / 3.0)).sin();
             // Map sine (-1..1) to a gentle brightness band (0.3..0.85).
             let t = (wave + 1.0) / 2.0;
-            let alpha = 0.3 + 0.55 * t;
+            let alpha = (0.3 + 0.55 * t) * fade;
             let color = Color { a: alpha, ..MUTED };
             dots = dots.push(text("●").size(9).color(color));
         }
@@ -4534,12 +5422,14 @@ impl Notiz {
         }
         inner = inner.push(dots);
         if let Some(activity) = &self.chat_activity {
-            inner = inner.push(text(activity.clone()).size(12).color(MUTED));
+            // A travelling shimmer across the words — brighter crest sweeping
+            // left→right — so tool activity reads as "live", like grok's
+            // "Searching… " line, instead of a flat static label.
+            inner = inner.push(shimmer_text(activity, self.chat_anim));
         }
-        let bubble = container(inner)
-            .padding([11, 15])
-            .style(move |_| theme::panel(SURFACE, BORDER, 14.0));
-        row![bubble, Space::new().width(Fill)].width(Fill).into()
+        // No panel background: the indicator floats in the conversation.
+        let floating = container(inner).padding([6, 2]);
+        row![floating, Space::new().width(Fill)].width(Fill).into()
     }
 
     /// An approval card for a pending write tool. Email sends get a rich "Mail"
@@ -4660,6 +5550,7 @@ impl Notiz {
                 raw.to_owned()
             }
         };
+        let daily_hours = parse_daily_hours(pending.call.arg("daily_hours"));
         let every = pending
             .call
             .arg("every_minutes")
@@ -4667,6 +5558,12 @@ impl Notiz {
             .parse::<i64>()
             .unwrap_or(1440)
             .max(1);
+        let cadence = if daily_hours.is_empty() {
+            format!("Runs {}", humanize_cadence(every))
+        } else {
+            let times: Vec<String> = daily_hours.iter().map(|h| format!("{h:02}:00")).collect();
+            format!("Runs daily at {}", times.join(", "))
+        };
         let header = row![
             lucide_icon("\u{E1E0}").size(15).color(INDIGO),
             text("Schedule routine").size(14).color(TEXT),
@@ -4683,9 +5580,7 @@ impl Notiz {
         column![
             header,
             text(title).size(16).color(TEXT),
-            text(format!("Runs {}", humanize_cadence(every)))
-                .size(12)
-                .color(DIM),
+            text(cadence).size(12).color(DIM),
             body,
         ]
         .spacing(8)
@@ -4730,6 +5625,7 @@ impl Notiz {
                 .padding(10)
                 .text_size(13)
                 .style(theme::pick_list)
+                .menu_style(theme::pick_list_menu)
                 .into()
         };
 
@@ -4757,6 +5653,8 @@ impl Notiz {
             .on_input(|value| Message::AgentEditorField(AgentField::Model(value)))
             .padding(10)
             .size(13.0)
+            .input_style(theme::input)
+            .menu_style(theme::pick_list_menu)
             .into()
         };
 
@@ -4926,7 +5824,8 @@ impl Notiz {
         })
         .padding(10)
         .text_size(13)
-        .style(theme::pick_list);
+        .style(theme::pick_list)
+        .menu_style(theme::pick_list_menu);
         let team_row = row![
             container(team_picker).width(Fill),
             button(text("Manage").size(12))
@@ -4953,6 +5852,8 @@ impl Notiz {
             .into()
         } else {
             // Click a tile (big icon + name) to grant/revoke — no checkbox.
+            // Tiles share the row width equally so they never overflow or clip
+            // the sidebar, no matter how many plugins are connected.
             let mut tiles = row![].spacing(8);
             for id in &ready {
                 if let Some(spec) = plugins::spec(id) {
@@ -4960,7 +5861,7 @@ impl Notiz {
                     let pid = id.clone();
                     let accent = if granted { plugin_brand(id) } else { MUTED };
                     let tile = column![
-                        plugin_glyph(id, 26.0, accent),
+                        plugin_glyph(id, 24.0, accent),
                         text(spec.name)
                             .size(11)
                             .color(if granted { TEXT } else { MUTED }),
@@ -4968,8 +5869,8 @@ impl Notiz {
                     .spacing(6)
                     .align_x(iced::Alignment::Center);
                     tiles = tiles.push(
-                        button(container(tile).center_x(Fill).padding([10, 8]))
-                            .width(96.0)
+                        button(container(tile).center_x(Fill).padding([10, 6]))
+                            .width(Fill)
                             .on_press(Message::ToggleAgentPlugin(pid, !granted))
                             .style(move |theme, status| plugin_tile_button(theme, status, granted)),
                     );
@@ -4999,9 +5900,7 @@ impl Notiz {
                         } else {
                             MUTED
                         }),
-                        text(humanize_cadence(routine.every_minutes))
-                            .size(11)
-                            .color(DIM),
+                        text(routine_cadence_label(routine)).size(11).color(DIM),
                     ]
                     .spacing(2)
                     .width(Fill);
@@ -5121,6 +6020,7 @@ impl Notiz {
                 .padding(8)
                 .text_size(12)
                 .style(theme::pick_list)
+                .menu_style(theme::pick_list_menu)
                 .into()
             };
 
@@ -5180,6 +6080,93 @@ impl Notiz {
     }
 
     /// Settings sheet: manage shared sources (providers). Each source is an
+    /// Voice-dictation settings: a local OpenAI-compatible transcription server
+    /// (Whisper via Lemonade). Edits persist immediately.
+    fn voice_settings(&self) -> Element<'_, Message> {
+        let dictation = &self.agent_config.dictation;
+        let intro = text(
+            "Voice dictation records your microphone and sends the audio to a \
+             local transcription server (Whisper via Lemonade), then puts the \
+             text in the chat composer. Audio stays on your machine as long as \
+             the endpoint is local.",
+        )
+        .size(12)
+        .color(MUTED);
+
+        fn field<'a>(
+            label: &'static str,
+            hint: &'static str,
+            input: Element<'a, Message>,
+        ) -> Element<'a, Message> {
+            column![
+                text(label).size(11).color(DIM),
+                input,
+                text(hint).size(10).color(DIM),
+            ]
+            .spacing(4)
+            .into()
+        }
+
+        let base_url = text_input("http://localhost:13305/api/v1", &dictation.base_url)
+            .on_input(Message::DictationBaseUrl)
+            .padding(10)
+            .size(13)
+            .style(theme::input);
+        let model = combo_box(
+            &self.voice_models,
+            "Whisper-Large-v3-Turbo",
+            Some(&dictation.model),
+            Message::DictationModel,
+        )
+        .on_input(Message::DictationModel)
+        .padding(10)
+        .size(13.0)
+        .input_style(theme::input)
+        .menu_style(theme::pick_list_menu);
+        let model_row = row![
+            container(model).width(Fill),
+            self.soft_icon_button(
+                "\u{E145}",
+                if self.voice_loading_models {
+                    "Loading models…"
+                } else {
+                    "Refresh models"
+                },
+                Message::VoiceFetchModels,
+            ),
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center);
+        let load_toggle = row![
+            checkbox(dictation.load_model)
+                .on_toggle(Message::DictationLoadToggle)
+                .size(16),
+            text("Load the model before transcribing (Lemonade)")
+                .size(12)
+                .color(MUTED),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+
+        column![
+            intro,
+            field(
+                "Endpoint",
+                "Base URL including the /api/v1 or /v1 prefix.",
+                base_url.into()
+            ),
+            field(
+                "Model",
+                "Pick from the server's models, or type one. Refresh to fetch \
+                 the list.",
+                model_row.into()
+            ),
+            load_toggle,
+        ]
+        .spacing(14)
+        .into()
+    }
+
     /// OpenAI-compatible endpoint with a base URL and an API key (from an env
     /// var like `OPENAI_API_KEY`, or pasted inline). Agents then pick a source.
     fn settings_sheet<'a>(&'a self) -> Element<'a, Message> {
@@ -5201,6 +6188,7 @@ impl Notiz {
         let tabs = row![
             tab("Sources", SettingsTab::Sources),
             tab("Plugins", SettingsTab::Plugins),
+            tab("Voice", SettingsTab::Voice),
             tab("Teams", SettingsTab::Teams),
         ]
         .spacing(6);
@@ -5209,6 +6197,16 @@ impl Notiz {
 
         if self.settings_tab == SettingsTab::Plugins {
             body = body.push(self.plugins_settings());
+            return container(scrollable(body).height(Fill).style(theme::scrollbar))
+                .width(SETTINGS_WIDTH)
+                .height(SETTINGS_HEIGHT)
+                .padding(18)
+                .style(|_| theme::panel(SIDEBAR, BORDER, 16.0))
+                .into();
+        }
+
+        if self.settings_tab == SettingsTab::Voice {
+            body = body.push(self.voice_settings());
             return container(scrollable(body).height(Fill).style(theme::scrollbar))
                 .width(SETTINGS_WIDTH)
                 .height(SETTINGS_HEIGHT)
@@ -5245,6 +6243,25 @@ impl Notiz {
                 Credential::Inline { .. } => "inline key".to_owned(),
                 Credential::None => "no key".to_owned(),
             };
+            let mut actions = row![].spacing(8).align_y(iced::Alignment::Center);
+            // Local servers keep a model resident in RAM; offer to unload it.
+            if provider.is_local() {
+                actions = actions.push(self.soft_icon_button(
+                    "\u{E140}",
+                    "Unload local model (free RAM)",
+                    Message::UnloadSource(provider.id),
+                ));
+            }
+            actions = actions.push(self.soft_icon_button(
+                "\u{E1C6}",
+                "Edit source",
+                Message::EditSource(provider.id),
+            ));
+            actions = actions.push(self.soft_icon_button(
+                "\u{E18E}",
+                "Delete source",
+                Message::DeleteSource(provider.id),
+            ));
             list = list.push(
                 container(
                     row![
@@ -5255,16 +6272,7 @@ impl Notiz {
                         ]
                         .spacing(2)
                         .width(Fill),
-                        self.soft_icon_button(
-                            "\u{E1C6}",
-                            "Edit source",
-                            Message::EditSource(provider.id)
-                        ),
-                        self.soft_icon_button(
-                            "\u{E18E}",
-                            "Delete source",
-                            Message::DeleteSource(provider.id)
-                        ),
+                        actions,
                     ]
                     .spacing(8)
                     .align_y(iced::Alignment::Center),
@@ -5575,7 +6583,8 @@ impl Notiz {
         })
         .padding(10)
         .text_size(13)
-        .style(theme::pick_list);
+        .style(theme::pick_list)
+        .menu_style(theme::pick_list_menu);
 
         let body = column![
             text("New agent").size(16).color(TEXT),
@@ -7474,6 +8483,19 @@ impl Notiz {
         if self.search.trim().is_empty() {
             self.visible_notes = self.notes.clone();
         }
+        self.collapse_unknown_folders();
+    }
+
+    /// Folders start collapsed. Any folder seen for the first time (vault open
+    /// or a newly-created folder) is collapsed; folders the user already
+    /// expanded this session are left as they are.
+    fn collapse_unknown_folders(&mut self) {
+        for folder in &self.folders {
+            if self.known_folders.insert(folder.clone()) {
+                // First time we see this folder → default to collapsed.
+                self.collapsed_folders.insert(folder.clone());
+            }
+        }
     }
 
     fn switch_vault_task(&mut self, create: bool) -> Task<Message> {
@@ -8187,6 +9209,8 @@ impl Notiz {
                 > 0.002
             || self.tab_reorder.is_some()
             || self.chat_sending
+            || self.typing.is_some()
+            || self.dictation.is_some()
         {
             time::every(Duration::from_millis(ANIM_TICK_MS)).map(|_| Message::AnimationTick)
         } else {
@@ -8198,6 +9222,26 @@ impl Notiz {
             time::every(Duration::from_secs(3)).map(|_| Message::ExternalTick),
             iced::event::listen_with(window_events),
         ])
+    }
+
+    /// Whole-interface zoom, driven by Ctrl+'='/'−'/'0'. iced multiplies every
+    /// widget's layout by this, so the UI scales uniformly like a browser zoom.
+    fn scale_factor(&self) -> f32 {
+        self.ui_scale
+    }
+
+    /// Width of the view's logical coordinate space. iced reports window
+    /// resizes in physical-independent logical pixels, but every widget's
+    /// layout is divided by `scale_factor`, so the drawable space is
+    /// `window_width / ui_scale`. Pins anchored to the right edge must use this
+    /// value or they land off-screen once the UI is zoomed in.
+    fn view_width(&self) -> f32 {
+        let scale = if self.ui_scale > 0.1 {
+            self.ui_scale
+        } else {
+            1.0
+        };
+        self.window_width / scale
     }
 
     fn theme(&self) -> Theme {
@@ -8317,6 +9361,26 @@ fn shorten(value: &str, max_chars: usize) -> String {
     }
 }
 
+/// A thin vertical rule used to separate clusters inside the usage badge.
+fn usage_divider<'a>() -> Element<'a, Message> {
+    container(Space::new().width(1).height(11))
+        .style(|_| theme::panel(BORDER, Color::TRANSPARENT, 0.5))
+        .into()
+}
+
+/// A tiny horizontal meter showing how full the context window is (0..1),
+/// filled from the left in `color` over a dim track.
+fn context_meter<'a>(frac: f32, color: Color) -> Element<'a, Message> {
+    const WIDTH: f32 = 32.0;
+    let fill = (WIDTH * frac.clamp(0.0, 1.0)).max(2.0);
+    let bar = container(Space::new().width(fill).height(5))
+        .style(move |_| theme::panel(color, Color::TRANSPARENT, 2.5));
+    container(bar)
+        .width(WIDTH)
+        .style(|_| theme::panel(SURFACE_ACTIVE, Color::TRANSPARENT, 2.5))
+        .into()
+}
+
 /// Formats a token count compactly: 980 → "980", 1_240 → "1.2k", 2_300_000 →
 /// "2.3M". Keeps the top-bar badge short while the tooltip shows the exact sum.
 fn compact_count(value: u64) -> String {
@@ -8330,21 +9394,45 @@ fn compact_count(value: u64) -> String {
 }
 
 /// One-call token accounting for a bubble tooltip, appending a cache note when
-/// the provider served part of the prompt from its prefix cache (discounted).
+/// the provider served part of the prompt from its prefix cache (discounted),
+/// and the generation speed when a local backend reported it.
 fn format_usage(usage: &notiz_services::agents::Usage) -> String {
-    let base = format!(
+    let mut out = format!(
         "{} tokens  ·  {} in / {} out",
         usage.total_tokens, usage.prompt_tokens, usage.completion_tokens
     );
     if usage.cached_tokens > 0 {
-        format!("{base}\n{} in cached (discounted)", usage.cached_tokens)
-    } else {
-        base
+        out.push_str(&format!("\n{} in cached (discounted)", usage.cached_tokens));
     }
+    if let Some(tps) = usage.decoding_tps {
+        out.push_str(&format!("\n{tps:.1} tok/s"));
+    }
+    out
 }
 
 fn lucide_icon<'a>(codepoint: &'static str) -> iced::widget::Text<'a> {
     text(codepoint).font(Font::with_name("lucide"))
+}
+
+/// A short status label whose brightness shimmers left→right, so in-flight tool
+/// activity (e.g. "Searching email…") reads as live rather than frozen. `anim`
+/// is the shared ~120Hz chat clock; a full sweep takes ~1.5s. Each word is its
+/// own span offset along the wave so the crest travels across the phrase.
+fn shimmer_text<'a>(label: &str, anim: u32) -> Element<'a, Message> {
+    let phase = anim as f32 * (std::f32::consts::TAU / 180.0);
+    let mut line = row![].spacing(4).align_y(iced::Alignment::Center);
+    let words: Vec<&str> = label.split_whitespace().collect();
+    let count = words.len().max(1) as f32;
+    for (i, word) in words.into_iter().enumerate() {
+        // Spread the crest across the whole phrase, then map sine to a gentle
+        // brightness band (0.45..1.0) over the muted base colour.
+        let wave = (phase - (i as f32 / count) * std::f32::consts::TAU).sin();
+        let t = (wave + 1.0) / 2.0;
+        let alpha = 0.45 + 0.55 * t;
+        let color = Color { a: alpha, ..MUTED };
+        line = line.push(text(word.to_owned()).size(12).color(color));
+    }
+    line.into()
 }
 
 /// Static lucide codepoint for a plugin id, so the icon can be passed to
@@ -8392,7 +9480,15 @@ fn plugin_glyph<'a>(id: &str, size: f32, color: Color) -> Element<'a, Message> {
         .center_y(size)
         .into();
     }
-    lucide_icon(plugin_icon(id)).size(size).color(color).into()
+    // Wrap the fallback lucide glyph in the same size×size centered box as the
+    // brand SVGs, so every plugin icon shares one baseline and height (a bare
+    // text glyph otherwise sits taller/higher than the boxed SVGs).
+    container(lucide_icon(plugin_icon(id)).size(size).color(color))
+        .width(size)
+        .height(size)
+        .center_x(size)
+        .center_y(size)
+        .into()
 }
 
 /// Button style for a plugin tile: filled when granted, ghosted otherwise.
@@ -8447,6 +9543,163 @@ fn chat_scroll_id() -> iced::widget::Id {
 
 fn chat_input_id() -> iced::widget::Id {
     "notiz-chat-input".into()
+}
+
+/// Rough chars-per-token estimate for budgeting. English/Portuguese prose is
+/// ~4 chars/token; we stay conservative.
+const CHARS_PER_TOKEN: usize = 4;
+/// Character budget for the conversation turns sent to the model, leaving room
+/// for the model's reply. Small local NPU models expose ~4k-token windows, so
+/// we keep the transcript well under that; large cloud models are unaffected in
+/// practice because real chats rarely exceed this.
+const CONTEXT_CHAR_BUDGET: usize = 9000;
+
+/// Picks the most recent conversation turns that fit within
+/// [`CONTEXT_CHAR_BUDGET`], after accounting for the system messages already
+/// queued in `prefix`. Always keeps at least the last turn so a send is never
+/// dropped. This prevents a growing transcript from overflowing a local model's
+/// context window (which surfaced as repeated "Max length reached!" 400s and a
+/// chat that "stopped responding").
+fn context_window(history: &[ChatMessage], prefix: &[ChatMessage]) -> Vec<ChatMessage> {
+    let used: usize = prefix.iter().map(|m| m.content.len()).sum::<usize>()
+        / CHARS_PER_TOKEN.max(1)
+        * CHARS_PER_TOKEN;
+    let mut remaining = CONTEXT_CHAR_BUDGET.saturating_sub(used);
+    let mut picked = Vec::new();
+    for message in history.iter().rev() {
+        let cost = message.content.len();
+        if !picked.is_empty() && cost > remaining {
+            break;
+        }
+        remaining = remaining.saturating_sub(cost);
+        picked.push(message.clone());
+    }
+    picked.reverse();
+    picked
+}
+
+/// Marker prefixing a stored running-summary message (a `System` turn produced
+/// by auto-compaction). Hidden from the raw transcript; shown as a chip.
+const SUMMARY_MARKER: &str = "[summary]";
+/// How many messages to reveal per page in the chat log. The whole history is
+/// kept in memory and on disk; this only bounds how many bubbles are built at
+/// once, so opening a long conversation stays snappy and the user pages older
+/// turns in on demand.
+const CHAT_PAGE_SIZE: usize = 30;
+/// Once the turns after the last summary exceed this many characters, the older
+/// ones are folded into a fresh summary. Above [`CONTEXT_CHAR_BUDGET`] so a
+/// summary is produced before the window has to trim anything mid-conversation.
+const COMPACT_CHAR_THRESHOLD: usize = 14_000;
+/// How many of the most recent turns stay verbatim when compacting, so the
+/// immediate thread of the conversation is never summarized away.
+const COMPACT_KEEP_RECENT: usize = 4;
+
+/// Whether a message is a stored running summary.
+fn is_summary(message: &ChatMessage) -> bool {
+    message.role == ChatRole::System && message.content.trim_start().starts_with(SUMMARY_MARKER)
+}
+
+/// The summary text without its marker.
+fn summary_text(message: &ChatMessage) -> String {
+    message
+        .content
+        .trim_start()
+        .strip_prefix(SUMMARY_MARKER)
+        .unwrap_or(&message.content)
+        .trim()
+        .to_owned()
+}
+
+/// Builds the messages to send after the system prefix: the latest running
+/// summary (if any) as compact context, then the most recent turns after it
+/// that fit the budget. Keeps the conversation coherent without resending a
+/// transcript that would overflow a small context window.
+fn build_context(history: &[ChatMessage], prefix: &[ChatMessage]) -> Vec<ChatMessage> {
+    let last_summary = history.iter().rposition(is_summary);
+    let (summary_msg, active): (Option<ChatMessage>, &[ChatMessage]) = match last_summary {
+        Some(index) => (
+            Some(ChatMessage {
+                role: ChatRole::System,
+                content: format!(
+                    "Conversation summary so far:\n{}",
+                    summary_text(&history[index])
+                ),
+                at: None,
+                usage: None,
+            }),
+            &history[index + 1..],
+        ),
+        None => (None, history),
+    };
+    let mut prefix_all: Vec<ChatMessage> = prefix.to_vec();
+    if let Some(summary) = &summary_msg {
+        prefix_all.push(summary.clone());
+    }
+    let windowed = context_window(active, &prefix_all);
+    let mut out = Vec::new();
+    if let Some(summary) = summary_msg {
+        out.push(summary);
+    }
+    out.extend(windowed);
+    out
+}
+
+/// Flattens turns into a plain transcript for the summarizer, dropping stored
+/// summaries and empty turns and labelling each remaining turn by speaker.
+fn render_transcript(messages: &[ChatMessage]) -> String {
+    let mut out = String::new();
+    for message in messages {
+        if is_summary(message) || message.content.trim().is_empty() {
+            continue;
+        }
+        let who = match message.role {
+            ChatRole::User => "User",
+            ChatRole::Assistant => "Assistant",
+            ChatRole::System => "Context",
+        };
+        out.push_str(who);
+        out.push_str(": ");
+        out.push_str(message.content.trim());
+        out.push_str("\n\n");
+    }
+    out
+}
+
+/// The instruction given to the model when compacting a conversation.
+const SUMMARIZE_INSTRUCTION: &str = "You compress a conversation into a compact \
+    running summary that preserves everything needed to continue it: decisions, \
+    facts, open questions, user preferences, names, numbers, and any task state. \
+    Write terse notes, not prose. Keep it under 250 words. Reply with only the \
+    summary.";
+
+/// Parses a `daily_hours` tool argument into a list of valid hours (0..=23).
+/// Accepts a JSON array ("[8,12,16,18]"), or a loose comma/space separated list
+/// ("8, 12, 16, 18" or "08:00 12:00"); anything out of range is dropped.
+fn parse_daily_hours(raw: &str) -> Vec<u32> {
+    let mut hours: Vec<u32> = raw
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|tok| !tok.is_empty())
+        .filter_map(|tok| tok.parse::<u32>().ok())
+        .filter(|h| *h < 24)
+        .collect();
+    hours.sort_unstable();
+    hours.dedup();
+    hours
+}
+
+/// Short cadence label for a routine in the config panel: fixed times of day
+/// ("8am, 12pm…") when set, otherwise the humanised interval ("daily", "hourly").
+fn routine_cadence_label(routine: &notiz_services::agents::Routine) -> String {
+    if routine.daily_hours.is_empty() {
+        humanize_cadence(routine.every_minutes)
+    } else {
+        let times: Vec<String> = routine
+            .daily_hours
+            .iter()
+            .map(|h| format!("{h:02}:00"))
+            .collect();
+        format!("daily at {}", times.join(", "))
+    }
 }
 
 /// Turns a minute interval into a short human cadence ("daily", "hourly",
@@ -8835,6 +10088,9 @@ fn window_events(
         iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
             Some(Message::SidebarCursorMoved(position.x, position.y))
         }
+        iced::Event::Window(iced::window::Event::Resized(size)) => {
+            Some(Message::WindowResized(size.width))
+        }
         iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
             Some(Message::SidebarResizeEnd)
         }
@@ -8867,6 +10123,12 @@ fn window_events(
                     Some(Message::SaveRequested)
                 }
                 Key::Character("f") if modifiers.control() => Some(Message::ToggleNoteSearch),
+                // Interface zoom: Ctrl+'='/'+' grow, Ctrl+'-'/'_' shrink,
+                // Ctrl+'0' reset. Accept both the shifted and unshifted glyphs
+                // so it works regardless of keyboard layout.
+                Key::Character("=" | "+") if modifiers.control() => Some(Message::ZoomUi(1)),
+                Key::Character("-" | "_") if modifiers.control() => Some(Message::ZoomUi(-1)),
+                Key::Character("0") if modifiers.control() => Some(Message::ZoomUi(0)),
                 // Vim-like view switch: only when nothing is capturing the key (reading mode).
                 Key::Character("i" | "e")
                     if !modifiers.control()
@@ -9327,12 +10589,223 @@ mod tests {
     }
 
     #[test]
+    fn silent_replies_keep_usage_without_visible_bubbles_or_stream_placeholders() {
+        use notiz_services::agents::{Completion, StreamEvent, Usage};
+        let mut workspace = TestWorkspace::new();
+        let app = &mut workspace.app;
+        let agent = Uuid::new_v4(); // Not configured: never writes real history.
+        app.chat_agent = Some(agent);
+        app.chat_messages.clear();
+        let usage = Usage {
+            prompt_tokens: 20,
+            completion_tokens: 3,
+            total_tokens: 23,
+            cached_tokens: 0,
+            decoding_tps: None,
+            context_used: None,
+        };
+        for delta in ["[", "NO_", "UPDATE]"] {
+            let _ = app.update(Message::ChatStream(agent, StreamEvent::Delta(delta.into())));
+            assert!(app.chat_messages.is_empty());
+        }
+        let _ = app.update(Message::ChatStream(
+            agent,
+            StreamEvent::Done(Completion {
+                content: "[NO_UPDATE]".into(),
+                usage: Some(usage),
+            }),
+        ));
+        assert!(!app.chat_sending);
+        assert!(app.typing.is_none());
+        assert!(is_internal_message(&app.chat_messages[0]));
+        assert_eq!(app.chat_messages[0].usage, Some(usage));
+        for content in ["", " \n\t", "[NO_UPDATE]"] {
+            assert!(is_internal_message(&ChatMessage::now(
+                ChatRole::Assistant,
+                content
+            )));
+        }
+        assert!(!is_internal_message(&ChatMessage::now(
+            ChatRole::Assistant,
+            "A new email arrived."
+        )));
+    }
+
+    #[test]
+    fn chat_pages_count_bubbles_and_stay_anchored_across_compaction() {
+        let mut workspace = TestWorkspace::new();
+        let app = &mut workspace.app;
+        let agent = Uuid::new_v4(); // No configured agent: no real persistence.
+        app.chat_agent = Some(agent);
+        app.chat_messages.clear();
+        for index in 0..70 {
+            app.chat_messages.push(ChatMessage::now(
+                ChatRole::Assistant,
+                format!("answer {index}"),
+            ));
+            for _ in 0..4 {
+                app.chat_messages
+                    .push(ChatMessage::now(ChatRole::User, "[tool result]\ninternal"));
+            }
+        }
+        app.chat_start = chat_page_start(&app.chat_messages, app.chat_messages.len());
+        assert_eq!(app.chat_messages[app.chat_start].content, "answer 40");
+        let _ = app.update(Message::ChatRevealOlder);
+        assert_eq!(app.chat_messages[app.chat_start].content, "answer 10");
+        // A summary before the page adjusts the index, not the oldest bubble.
+        let _ = app.update(Message::Compacted(agent, Ok(("older summary".into(), 5))));
+        assert_eq!(app.chat_messages[app.chat_start].content, "answer 10");
+        // Summaries inside the page and new replies cannot evict loaded bubbles.
+        let start = app.chat_start;
+        let _ = app.update(Message::Compacted(agent, Ok(("new summary".into(), 250))));
+        app.chat_messages
+            .push(ChatMessage::now(ChatRole::Assistant, "new reply"));
+        assert_eq!(app.chat_start, start);
+        assert_eq!(app.chat_messages[app.chat_start].content, "answer 10");
+        let _ = app.update(Message::ChatRevealOlder);
+        assert_eq!(app.chat_start, 0);
+        assert_eq!(app.chat_messages[0].content, "answer 0");
+        assert_eq!(
+            app.chat_messages
+                .iter()
+                .filter(|m| m.content.starts_with("answer "))
+                .count(),
+            70
+        );
+    }
+
+    #[test]
     fn recognizes_internal_preview_links() {
         assert_eq!(
             internal_link_target("notiz://Projeto%20Atlas"),
             Some("Projeto Atlas".into())
         );
         assert_eq!(internal_link_target("https://example.com"), None);
+    }
+
+    #[test]
+    fn context_window_keeps_recent_turns_and_never_drops_the_last() {
+        let msg = |text: &str| ChatMessage::now(ChatRole::User, text.to_owned());
+        // A long history well over the budget.
+        let history: Vec<ChatMessage> = (0..50)
+            .map(|i| msg(&format!("{i}: {}", "x".repeat(500))))
+            .collect();
+        let picked = context_window(&history, &[]);
+        assert!(picked.len() < history.len(), "should trim old turns");
+        // The newest turn is preserved.
+        assert_eq!(
+            picked.last().unwrap().content,
+            history.last().unwrap().content
+        );
+        // Total stays within budget.
+        let total: usize = picked.iter().map(|m| m.content.len()).sum();
+        assert!(total <= CONTEXT_CHAR_BUDGET);
+    }
+
+    #[test]
+    fn context_window_sends_the_last_turn_even_if_huge() {
+        let big = ChatMessage::now(ChatRole::User, "y".repeat(CONTEXT_CHAR_BUDGET * 3));
+        let picked = context_window(std::slice::from_ref(&big), &[]);
+        assert_eq!(picked.len(), 1);
+    }
+
+    #[test]
+    fn build_context_prepends_latest_summary_and_drops_pre_summary_turns() {
+        let mut history = vec![
+            ChatMessage::now(ChatRole::User, "old question"),
+            ChatMessage::now(ChatRole::Assistant, "old answer"),
+        ];
+        history.push(ChatMessage {
+            role: ChatRole::System,
+            content: format!("{SUMMARY_MARKER} user asked X; decided Y"),
+            at: None,
+            usage: None,
+        });
+        history.push(ChatMessage::now(ChatRole::User, "new question"));
+
+        let built = build_context(&history, &[]);
+        // First sent message is the summary context, not the raw "[summary]".
+        assert!(built[0].content.starts_with("Conversation summary so far:"));
+        assert!(built[0].content.contains("decided Y"));
+        // The pre-summary turns are gone; the post-summary turn survives.
+        assert!(built.iter().any(|m| m.content == "new question"));
+        assert!(!built.iter().any(|m| m.content == "old question"));
+    }
+
+    #[test]
+    fn summary_helpers_detect_and_strip_marker() {
+        let msg = ChatMessage {
+            role: ChatRole::System,
+            content: format!("{SUMMARY_MARKER}  notes here "),
+            at: None,
+            usage: None,
+        };
+        assert!(is_summary(&msg));
+        assert_eq!(summary_text(&msg), "notes here");
+        assert!(!is_summary(&ChatMessage::now(ChatRole::User, "hi")));
+    }
+
+    #[test]
+    fn compaction_inserts_summary_without_dropping_raw_turns() {
+        let mut workspace = TestWorkspace::new();
+        let app = &mut workspace.app;
+        // A self-contained agent so the test never depends on (or touches) the
+        // real agents config.
+        let agent = Uuid::new_v4();
+        app.agent_config.agents.push(Agent {
+            id: agent,
+            name: "Tester".to_owned(),
+            provider_id: Uuid::nil(),
+            model: String::new(),
+            role: String::new(),
+            icon: "0".to_owned(),
+            color: String::new(),
+            memory_enabled: false,
+            enabled_plugins: Vec::new(),
+            team_id: None,
+            can_delegate: false,
+        });
+        app.chat_agent = Some(agent);
+        app.chat_messages = vec![
+            ChatMessage::now(ChatRole::User, "first question"),
+            ChatMessage::now(ChatRole::Assistant, "first answer"),
+            ChatMessage::now(ChatRole::User, "second question"),
+            ChatMessage::now(ChatRole::Assistant, "second answer"),
+        ];
+        // Summarize the first two turns (replaced = 2): the summary divider is
+        // inserted at index 2 and every raw turn is preserved around it.
+        let _ = app.update(Message::Compacted(
+            agent,
+            Ok(("they greeted".to_owned(), 2)),
+        ));
+        assert_eq!(app.chat_messages.len(), 5);
+        assert!(is_summary(&app.chat_messages[2]));
+        assert_eq!(app.chat_messages[0].content, "first question");
+        assert_eq!(app.chat_messages[4].content, "second answer");
+        // What the model would see stays small: only the summary + the turns
+        // after it, never the folded raw ones.
+        let built = build_context(&app.chat_messages, &[]);
+        assert!(built[0].content.starts_with("Conversation summary so far:"));
+        assert!(!built.iter().any(|m| m.content == "first question"));
+        assert!(built.iter().any(|m| m.content == "second answer"));
+    }
+
+    #[test]
+    fn render_transcript_labels_speakers_and_skips_summaries() {
+        let history = vec![
+            ChatMessage {
+                role: ChatRole::System,
+                content: format!("{SUMMARY_MARKER} prior"),
+                at: None,
+                usage: None,
+            },
+            ChatMessage::now(ChatRole::User, "hello"),
+            ChatMessage::now(ChatRole::Assistant, "hi there"),
+        ];
+        let text = render_transcript(&history);
+        assert!(text.contains("User: hello"));
+        assert!(text.contains("Assistant: hi there"));
+        assert!(!text.contains("prior"));
     }
 
     #[test]

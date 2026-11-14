@@ -83,6 +83,51 @@ struct Message {
 struct Payload {
     #[serde(default)]
     headers: Vec<Header>,
+    #[serde(default, rename = "mimeType")]
+    mime_type: String,
+    #[serde(default)]
+    body: PartBody,
+    #[serde(default)]
+    parts: Vec<Payload>,
+}
+
+/// A MIME part's body. Gmail puts the content in `data` (base64url) for leaf
+/// parts; container parts (multipart/*) leave it empty and carry `parts`.
+#[derive(Deserialize, Default)]
+struct PartBody {
+    #[serde(default)]
+    data: String,
+}
+
+impl Payload {
+    /// Walks the MIME tree and returns the best human-readable body: the first
+    /// `text/plain` part if present, otherwise a tag-stripped `text/html` part.
+    /// Returns an empty string when nothing decodable is found.
+    fn best_text(&self) -> String {
+        if let Some(text) = self.find_decoded("text/plain") {
+            return text;
+        }
+        if let Some(html) = self.find_decoded("text/html") {
+            return strip_html(&html);
+        }
+        String::new()
+    }
+
+    fn find_decoded(&self, mime: &str) -> Option<String> {
+        if self.mime_type.eq_ignore_ascii_case(mime) && !self.body.data.is_empty() {
+            let decoded = base64url_decode(&self.body.data);
+            let text = String::from_utf8_lossy(&decoded).trim().to_owned();
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+        for part in &self.parts {
+            if let Some(found) = part.find_decoded(mime) {
+                return Some(found);
+            }
+        }
+        None
+    }
 }
 
 #[derive(Deserialize)]
@@ -143,15 +188,16 @@ pub async fn search_email(
     Ok(out)
 }
 
-/// Reads a single message's metadata and snippet by id.
+/// Reads a single message by id: headers plus the full decoded body. Gmail's
+/// `snippet` is only a ~200-char teaser cut mid-sentence, so we fetch
+/// `format=full` and decode the actual MIME body (plain text preferred, HTML
+/// stripped as a fallback), bounded so a huge email can't blow up the context.
 pub async fn read_email(config: &OAuthConfig, account_id: Uuid, id: &str) -> AgentResult<String> {
     let token = oauth::access_token(config, account_id).await?;
     let client = reqwest::Client::new();
     let message: Message = get_json(
         &client,
-        &format!(
-            "{GMAIL_BASE}/messages/{id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date"
-        ),
+        &format!("{GMAIL_BASE}/messages/{id}?format=full"),
         &token,
     )
     .await?;
@@ -164,13 +210,27 @@ pub async fn read_email(config: &OAuthConfig, account_id: Uuid, id: &str) -> Age
             .map(|h| h.value.as_str())
             .unwrap_or("")
     };
+    // Prefer the decoded body; fall back to the snippet only if nothing decodes.
+    let mut body = message.payload.best_text();
+    if body.is_empty() {
+        body = message.snippet.trim().to_owned();
+    }
+    // Keep the payload bounded so a huge email doesn't blow up the context.
+    const MAX: usize = 8000;
+    if body.len() > MAX {
+        let mut end = MAX;
+        while !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        body = format!("{}\n…(truncated)", &body[..end]);
+    }
     Ok(format!(
         "From: {}\nTo: {}\nDate: {}\nSubject: {}\n\n{}",
         header("From"),
         header("To"),
         header("Date"),
         header("Subject"),
-        message.snippet.trim(),
+        body,
     ))
 }
 
@@ -502,6 +562,95 @@ fn base64url(input: &[u8]) -> String {
     out
 }
 
+/// Decodes base64url (Gmail message bodies), tolerating missing padding and
+/// embedded newlines. Invalid input yields whatever decoded cleanly.
+fn base64url_decode(input: &str) -> Vec<u8> {
+    fn val(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(input.len() / 4 * 3);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for &b in input.as_bytes() {
+        let Some(v) = val(b) else { continue };
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    out
+}
+
+/// Crudely turns an HTML email body into readable plain text: drops `<style>`/
+/// `<script>` blocks, strips tags, and unescapes the few common entities. Good
+/// enough for an agent to summarize; not a full HTML renderer.
+fn strip_html(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            // Skip the content of <style>/<script> wholesale.
+            let lower: String = html[i..(i + 8).min(html.len())].to_ascii_lowercase();
+            let skip_tag = if lower.starts_with("<style") {
+                Some("</style>")
+            } else if lower.starts_with("<script") {
+                Some("</script>")
+            } else {
+                None
+            };
+            if let Some(close) = skip_tag
+                && let Some(rel) = html[i..].to_ascii_lowercase().find(close)
+            {
+                i += rel + close.len();
+                continue;
+            }
+            // Otherwise skip just this tag; add a space so words don't fuse.
+            if let Some(rel) = html[i..].find('>') {
+                out.push(' ');
+                i += rel + 1;
+                continue;
+            }
+            break;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    let out = out
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'");
+    // Collapse the runs of whitespace the tag-stripping leaves behind.
+    let mut collapsed = String::with_capacity(out.len());
+    let mut last_blank = false;
+    for line in out.lines() {
+        let trimmed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if trimmed.is_empty() {
+            if !last_blank {
+                collapsed.push('\n');
+            }
+            last_blank = true;
+        } else {
+            collapsed.push_str(&trimmed);
+            collapsed.push('\n');
+            last_blank = false;
+        }
+    }
+    collapsed.trim().to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,5 +676,59 @@ mod tests {
             urlencode("from:me after:2026/01/01"),
             "from%3Ame%20after%3A2026%2F01%2F01"
         );
+    }
+
+    #[test]
+    fn base64url_decode_roundtrips_and_ignores_newlines_and_padding() {
+        for vector in ["", "f", "fo", "foo", "foob", "fooba", "foobar"] {
+            let encoded = base64url(vector.as_bytes());
+            assert_eq!(base64url_decode(&encoded), vector.as_bytes());
+        }
+        // Gmail wraps data with newlines and may include '=' padding.
+        let encoded = base64url(b"Hello, world!");
+        let wrapped = format!("{}\n{}==", &encoded[..4], &encoded[4..]);
+        assert_eq!(base64url_decode(&wrapped), b"Hello, world!");
+    }
+
+    #[test]
+    fn best_text_prefers_plain_and_walks_multipart() {
+        // multipart/alternative with an HTML and a plain part: plain wins, whole.
+        let plain = base64url(b"Line one.\nLine two, not cut off.");
+        let html = base64url(b"<p>ignored</p>");
+        let payload = Payload {
+            headers: vec![],
+            mime_type: "multipart/alternative".into(),
+            body: PartBody::default(),
+            parts: vec![
+                Payload {
+                    headers: vec![],
+                    mime_type: "text/html".into(),
+                    body: PartBody { data: html },
+                    parts: vec![],
+                },
+                Payload {
+                    headers: vec![],
+                    mime_type: "text/plain".into(),
+                    body: PartBody { data: plain },
+                    parts: vec![],
+                },
+            ],
+        };
+        assert_eq!(payload.best_text(), "Line one.\nLine two, not cut off.");
+    }
+
+    #[test]
+    fn best_text_falls_back_to_stripped_html() {
+        let html = base64url(b"<style>p{color:red}</style><p>Hi&nbsp;there</p><b>bold</b>");
+        let payload = Payload {
+            headers: vec![],
+            mime_type: "text/html".into(),
+            body: PartBody { data: html },
+            parts: vec![],
+        };
+        let text = payload.best_text();
+        assert!(text.contains("Hi there"), "got: {text:?}");
+        assert!(text.contains("bold"));
+        assert!(!text.contains("color:red"));
     }
 }

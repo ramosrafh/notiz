@@ -77,6 +77,21 @@ impl Provider {
     fn models_url(&self) -> String {
         format!("{}/models", self.base_url.trim_end_matches('/'))
     }
+
+    /// Whether this source points at a local server (loopback host). Only such
+    /// endpoints expose Lemonade's `/unload` and keep a model resident in RAM,
+    /// so the "unload" control is offered only for these.
+    pub fn is_local(&self) -> bool {
+        let host = self
+            .base_url
+            .split("://")
+            .nth(1)
+            .unwrap_or(&self.base_url)
+            .split(['/', ':'])
+            .next()
+            .unwrap_or_default();
+        matches!(host, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
+    }
 }
 
 /// A configured assistant: a provider + model + persona.
@@ -131,9 +146,10 @@ fn default_true() -> bool {
     true
 }
 
-/// A scheduled routine: a saved prompt the agent runs automatically on an
-/// interval (GrokBot-style). Created by the agent via the `schedule_routine`
-/// tool after the user approves, and manageable from the agent's config panel.
+/// A scheduled routine: a saved prompt the agent runs automatically, either on
+/// a fixed interval (GrokBot-style) or at specific local times of day. Created
+/// by the agent via the `schedule_routine` tool after the user approves, and
+/// manageable from the agent's config panel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Routine {
     pub id: Uuid,
@@ -142,8 +158,14 @@ pub struct Routine {
     pub title: String,
     /// The prompt sent to the agent each time the routine fires.
     pub prompt: String,
-    /// How often it runs, in minutes (e.g. 1440 = daily).
+    /// How often it runs, in minutes (e.g. 1440 = daily). Used only when
+    /// `daily_hours` is empty; otherwise it is ignored in favour of fixed times.
     pub every_minutes: i64,
+    /// Specific local hours of the day to run at, 0..=23 (e.g. [8, 12, 16, 18]).
+    /// When non-empty this overrides `every_minutes`, so a routine can run at
+    /// chosen times without also firing overnight.
+    #[serde(default)]
+    pub daily_hours: Vec<u32>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Unix epoch seconds of the next scheduled run.
@@ -151,16 +173,87 @@ pub struct Routine {
 }
 
 impl Routine {
-    /// Advances `next_run` to the next slot at/after `now` (epoch secs),
-    /// stepping by `every_minutes` so a missed run doesn't fire repeatedly.
+    /// Advances `next_run` to the next slot strictly after `now` (epoch secs),
+    /// so a missed run doesn't fire repeatedly. Uses the daily-times schedule
+    /// when `daily_hours` is set, otherwise steps by `every_minutes`.
     pub fn advance_past(&mut self, now: i64) {
+        if self.next_run > now {
+            return;
+        }
+        self.next_run = self.next_slot_after(now);
+    }
+
+    /// The next run time strictly after `now` (epoch secs), per this routine's
+    /// schedule. Public so callers can also seed `next_run` on creation.
+    pub fn next_slot_after(&self, now: i64) -> i64 {
+        if !self.daily_hours.is_empty() {
+            return next_daily_slot(&self.daily_hours, now);
+        }
         let step = self.every_minutes.max(1) * 60;
-        if self.next_run <= now {
-            let behind = now - self.next_run;
-            let skips = behind / step + 1;
-            self.next_run += skips * step;
+        let anchor = if self.next_run == 0 {
+            now
+        } else {
+            self.next_run
+        };
+        if anchor > now {
+            return anchor;
+        }
+        let behind = now - anchor;
+        let skips = behind / step + 1;
+        anchor + skips * step
+    }
+
+    /// A short machine-and-human readable cadence description, used both in the
+    /// tools prompt (so the model can update a routine) and as a fallback label.
+    pub fn cadence_label(&self) -> String {
+        if !self.daily_hours.is_empty() {
+            let mut hours = self.daily_hours.clone();
+            hours.sort_unstable();
+            hours.dedup();
+            let times: Vec<String> = hours.iter().map(|h| format!("{h:02}:00")).collect();
+            format!("daily at {}", times.join(", "))
+        } else {
+            format!("every {} minute(s)", self.every_minutes)
         }
     }
+}
+
+/// The next epoch-second strictly after `now` whose local time lands on one of
+/// `hours` (each 0..=23) at minute 0. Scans up to two local days so DST shifts
+/// never leave it without an answer. Invalid/ambiguous local times are skipped.
+fn next_daily_slot(hours: &[u32], now: i64) -> i64 {
+    use chrono::{Local, TimeZone};
+    let mut sorted: Vec<u32> = hours.iter().copied().filter(|h| *h < 24).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.is_empty() {
+        // No valid hours: fall back to one day out so we never busy-loop.
+        return now + 24 * 3600;
+    }
+    let now_local = Local.timestamp_opt(now, 0).single();
+    let base = match now_local {
+        Some(dt) => dt.date_naive(),
+        None => return now + 3600,
+    };
+    for day_offset in 0..2 {
+        let date = base + chrono::Duration::days(day_offset);
+        for &hour in &sorted {
+            let Some(naive) = date.and_hms_opt(hour, 0, 0) else {
+                continue;
+            };
+            // Resolve the local wall-clock time to an instant (pick the earlier
+            // on a DST fold; skip nonexistent spring-forward times).
+            let Some(dt) = Local.from_local_datetime(&naive).earliest() else {
+                continue;
+            };
+            let ts = dt.timestamp();
+            if ts > now {
+                return ts;
+            }
+        }
+    }
+    // Everything today/tomorrow was already past (shouldn't happen): a day out.
+    now + 24 * 3600
 }
 
 /// The whole agents configuration, persisted as one JSON file.
@@ -187,6 +280,35 @@ pub struct AgentConfig {
     /// Scheduled routines created by agents and approved by the user.
     #[serde(default)]
     pub routines: Vec<Routine>,
+    /// Voice-dictation settings (local Whisper/Lemonade endpoint). Optional;
+    /// defaults point at a local Lemonade server.
+    #[serde(default)]
+    pub dictation: Dictation,
+}
+
+/// Settings for voice dictation: record the mic, POST the audio to an
+/// OpenAI-compatible `audio/transcriptions` endpoint, and put the text in the
+/// composer. Defaults target a local Lemonade server running Whisper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dictation {
+    /// Base URL of the transcription server, including the `/api/v1` (or `/v1`)
+    /// prefix, e.g. `http://localhost:13305/api/v1`.
+    pub base_url: String,
+    /// Model name sent as the `model` form field, e.g. `Whisper-Large-v3-Turbo`.
+    pub model: String,
+    /// Whether a `POST /load` is issued before the first transcription (Lemonade
+    /// loads models on demand).
+    pub load_model: bool,
+}
+
+impl Default for Dictation {
+    fn default() -> Self {
+        Self {
+            base_url: "http://localhost:13305/api/v1".to_owned(),
+            model: "Whisper-Large-v3-Turbo".to_owned(),
+            load_model: true,
+        }
+    }
 }
 
 impl AgentConfig {
@@ -222,6 +344,7 @@ impl AgentConfig {
             teams: Vec::new(),
             plugins: Vec::new(),
             routines: Vec::new(),
+            dictation: Dictation::default(),
         }
     }
 
@@ -291,7 +414,7 @@ impl AgentConfig {
 }
 
 /// A single chat message exchanged with the model.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: ChatRole,
     pub content: String,
@@ -376,9 +499,21 @@ impl AgentStore {
     }
 }
 
+/// Builds an HTTP client with sane timeouts. Without these, a hung or
+/// restarting local server (e.g. Lemonade) leaves a request pending forever,
+/// which never clears the UI's `chat_sending` guard and silently freezes the
+/// chat. A failed request becomes a reported error instead.
+fn http_client(request_timeout: std::time::Duration) -> AgentResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(request_timeout)
+        .build()
+        .map_err(|error| AgentError::Http(error.to_string()))
+}
+
 /// Lists the model ids a provider advertises via `GET /v1/models`.
 pub async fn list_models(provider: Provider) -> AgentResult<Vec<String>> {
-    let client = reqwest::Client::new();
+    let client = http_client(std::time::Duration::from_secs(30))?;
     let mut request = client.get(provider.models_url());
     if let Some(token) = provider.credential.resolve()? {
         request = request.bearer_auth(token);
@@ -405,13 +540,40 @@ pub async fn list_models(provider: Provider) -> AgentResult<Vec<String>> {
     Ok(ids)
 }
 
+/// Asks a local server (Lemonade/FastFlowLM) to unload its resident model and
+/// free the RAM/VRAM it held. `POST /api/v1/unload` with no body; a 404 (older
+/// servers) is treated as success since there is then nothing to unload.
+pub async fn unload_model(provider: Provider) -> AgentResult<()> {
+    let client = http_client(std::time::Duration::from_secs(30))?;
+    let url = format!("{}/unload", provider.base_url.trim_end_matches('/'));
+    let mut request = client.post(url);
+    if let Some(token) = provider.credential.resolve()? {
+        request = request.bearer_auth(token);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| AgentError::Http(error.to_string()))?;
+    let status = response.status();
+    if status.is_success() || status.as_u16() == 404 {
+        return Ok(());
+    }
+    let body = response.text().await.unwrap_or_default();
+    Err(AgentError::Api {
+        status: status.as_u16(),
+        body,
+    })
+}
+
 /// Sends a chat completion (non-streaming) and returns the assistant reply.
 pub async fn complete(
     provider: Provider,
     model: String,
     messages: Vec<ChatMessage>,
 ) -> AgentResult<Completion> {
-    let client = reqwest::Client::new();
+    // Generation on a local NPU can take a while; allow more than the metadata
+    // calls but still bound it so a stuck backend never hangs the chat forever.
+    let client = http_client(std::time::Duration::from_secs(180))?;
     // Only role/content go to the model — strip local-only fields like `at`.
     let wire: Vec<WireMessage> = messages
         .iter()
@@ -424,6 +586,7 @@ pub async fn complete(
         model: &model,
         messages: &wire,
         stream: false,
+        stream_options: None,
     });
     if let Some(token) = provider.credential.resolve()? {
         request = request.bearer_auth(token);
@@ -457,8 +620,250 @@ pub async fn complete(
         .ok_or(AgentError::MalformedResponse)
 }
 
+/// One event from a streaming completion. The UI appends every [`Delta`] to the
+/// in-flight bubble, then applies the final [`Completion`] (text + usage) when
+/// [`Done`] arrives. [`Failed`] mirrors the error `complete` would have returned.
+///
+/// [`Delta`]: StreamEvent::Delta
+/// [`Done`]: StreamEvent::Done
+/// [`Failed`]: StreamEvent::Failed
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamEvent {
+    /// A chunk of assistant text to append to the current reply.
+    Delta(String),
+    /// The stream finished cleanly; carries the full text and any usage totals.
+    Done(Completion),
+    /// The request or stream failed; carries a human-readable message.
+    Failed(String),
+}
+
+/// Minimal shape of a streaming `chat.completion.chunk` SSE payload.
+#[derive(Deserialize)]
+struct ChatChunk {
+    #[serde(default)]
+    choices: Vec<ChunkChoice>,
+    #[serde(default)]
+    usage: Option<WireUsage>,
+}
+
+#[derive(Deserialize)]
+struct ChunkChoice {
+    #[serde(default)]
+    delta: ChunkDelta,
+}
+
+#[derive(Deserialize, Default)]
+struct ChunkDelta {
+    #[serde(default)]
+    content: Option<String>,
+}
+
+/// Streams a chat completion, yielding [`StreamEvent`]s as tokens arrive.
+///
+/// Both backends we target (the Driva gateway and local Lemonade/FastFlowLM)
+/// speak the same OpenAI SSE dialect: `data: {json}` lines, a trailing
+/// `data: [DONE]`, and the final chunk carrying `usage`. Lemonade also emits
+/// `: ping` comment lines, which we skip. The accumulated text is returned in
+/// the terminal [`Done`](StreamEvent::Done) so the caller can still run the
+/// whole-reply checks (tool calls, `@teammate` handoffs) exactly as before.
+pub fn complete_stream(
+    provider: Provider,
+    model: String,
+    messages: Vec<ChatMessage>,
+) -> impl futures::Stream<Item = StreamEvent> {
+    let start = StreamState::Start(Box::new((provider, model, messages)));
+    futures::stream::unfold(start, |state| async move {
+        match state {
+            StreamState::Start(boxed) => {
+                let (provider, model, messages) = *boxed;
+                match open_stream(provider, model, messages).await {
+                    Ok(response) => {
+                        let running = RunningStream {
+                            response,
+                            buffer: String::new(),
+                            text: String::new(),
+                            usage: None,
+                        };
+                        pump_stream(running).await
+                    }
+                    Err(error) => Some((StreamEvent::Failed(error.to_string()), StreamState::End)),
+                }
+            }
+            StreamState::Running(running) => pump_stream(*running).await,
+            StreamState::End => None,
+        }
+    })
+}
+
+enum StreamState {
+    Start(Box<(Provider, String, Vec<ChatMessage>)>),
+    Running(Box<RunningStream>),
+    End,
+}
+
+struct RunningStream {
+    response: reqwest::Response,
+    /// Bytes received but not yet split into complete SSE lines.
+    buffer: String,
+    /// All assistant text seen so far (returned in the final `Done`).
+    text: String,
+    usage: Option<Usage>,
+}
+
+/// Opens the streaming request and validates the HTTP status before any chunk
+/// is consumed, so auth/model errors surface as a single `Failed`.
+async fn open_stream(
+    provider: Provider,
+    model: String,
+    messages: Vec<ChatMessage>,
+) -> AgentResult<reqwest::Response> {
+    let client = http_client(std::time::Duration::from_secs(180))?;
+    let wire: Vec<WireMessage> = messages
+        .iter()
+        .map(|message| WireMessage {
+            role: message.role,
+            content: &message.content,
+        })
+        .collect();
+    let mut request = client.post(provider.chat_url()).json(&ChatRequest {
+        model: &model,
+        messages: &wire,
+        stream: true,
+        stream_options: Some(StreamOptions {
+            include_usage: true,
+        }),
+    });
+    if let Some(token) = provider.credential.resolve()? {
+        request = request.bearer_auth(token);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| AgentError::Http(error.to_string()))?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(AgentError::Api {
+            status: status.as_u16(),
+            body,
+        });
+    }
+    Ok(response)
+}
+
+/// Owns the running stream, emitting the next user-visible event. It first
+/// drains any complete SSE lines already buffered; failing that it reads more
+/// bytes and retries. Keeps looping over keep-alive/comment frames so they
+/// never surface as events. `running` is threaded by value — no placeholders.
+async fn pump_stream(mut running: RunningStream) -> Option<(StreamEvent, StreamState)> {
+    loop {
+        // 1) Try to produce an event from whole lines already buffered.
+        match drain_buffer(&mut running) {
+            DrainResult::Delta(text) => {
+                return Some((
+                    StreamEvent::Delta(text),
+                    StreamState::Running(Box::new(running)),
+                ));
+            }
+            DrainResult::Done => {
+                let completion = Completion {
+                    content: std::mem::take(&mut running.text),
+                    usage: running.usage,
+                };
+                return Some((StreamEvent::Done(completion), StreamState::End));
+            }
+            DrainResult::NeedMore => {}
+        }
+        // 2) No full event buffered; pull the next network chunk.
+        match running.response.chunk().await {
+            Ok(Some(bytes)) => running.buffer.push_str(&String::from_utf8_lossy(&bytes)),
+            Ok(None) => {
+                // Connection ended without an explicit [DONE]; finish with what
+                // we have so the caller still gets the text and usage.
+                let completion = Completion {
+                    content: std::mem::take(&mut running.text),
+                    usage: running.usage,
+                };
+                return Some((StreamEvent::Done(completion), StreamState::End));
+            }
+            Err(error) => {
+                return Some((
+                    StreamEvent::Failed(AgentError::Http(error.to_string()).to_string()),
+                    StreamState::End,
+                ));
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+enum DrainResult {
+    /// Text to append was decoded from one or more buffered chunks.
+    Delta(String),
+    /// A terminal `[DONE]` line was seen.
+    Done,
+    /// Only a partial line remains; the caller should read more bytes.
+    NeedMore,
+}
+
+/// Pops complete `\n`-terminated SSE lines out of the buffer, accumulating text
+/// and usage. Coalesces consecutive content deltas into one returned chunk so
+/// the UI advances in reasonable steps.
+fn drain_buffer(running: &mut RunningStream) -> DrainResult {
+    parse_sse_lines(&mut running.buffer, &mut running.text, &mut running.usage)
+}
+
+/// Pure SSE parsing used by [`drain_buffer`], split out so it can be tested
+/// without a live `reqwest::Response`. Mutates `buffer` (consuming whole lines),
+/// appends decoded content to `text`, and records the latest `usage`.
+fn parse_sse_lines(
+    buffer: &mut String,
+    text: &mut String,
+    usage: &mut Option<Usage>,
+) -> DrainResult {
+    let mut delta = String::new();
+    while let Some(newline) = buffer.find('\n') {
+        let line: String = buffer.drain(..=newline).collect();
+        let line = line.trim_end_matches(['\r', '\n']).trim();
+        // Blank separators and `:`-prefixed comments (Lemonade `: ping`) are skipped.
+        if line.is_empty() || line.starts_with(':') {
+            continue;
+        }
+        let Some(payload) = line.strip_prefix("data:").map(str::trim) else {
+            continue;
+        };
+        if payload == "[DONE]" {
+            if !delta.is_empty() {
+                // Surface the pending text first; [DONE] is re-read next pass
+                // (the buffer is empty, so the next chunk/EOF ends the stream).
+                text.push_str(&delta);
+                buffer.push_str("data: [DONE]\n");
+                return DrainResult::Delta(delta);
+            }
+            return DrainResult::Done;
+        }
+        let Ok(chunk) = serde_json::from_str::<ChatChunk>(payload) else {
+            continue;
+        };
+        if let Some(wire) = chunk.usage {
+            *usage = Some(Usage::from(wire));
+        }
+        for choice in chunk.choices {
+            if let Some(content) = choice.delta.content {
+                delta.push_str(&content);
+            }
+        }
+    }
+    if !delta.is_empty() {
+        text.push_str(&delta);
+        DrainResult::Delta(delta)
+    } else {
+        DrainResult::NeedMore
+    }
+}
+
 /// A model reply plus the token accounting the endpoint reported (if any).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Completion {
     pub content: String,
     pub usage: Option<Usage>,
@@ -467,7 +872,7 @@ pub struct Completion {
 /// Token counts for a single completion, as returned by an OpenAI-compatible
 /// endpoint's `usage` object. Note a plain `/chat/completions` endpoint does
 /// NOT expose subscription/plan quota — only per-call counts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     #[serde(default)]
     pub prompt_tokens: u32,
@@ -480,6 +885,15 @@ pub struct Usage {
     /// 0 on endpoints that don't report it.
     #[serde(default)]
     pub cached_tokens: u32,
+    /// Decoding (generation) speed in tokens/second, when the endpoint reports
+    /// it (e.g. local Lemonade/FastFlowLM). `None` on endpoints that don't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoding_tps: Option<f32>,
+    /// Fraction of the model's KV context window occupied after this call, 0..1,
+    /// when the endpoint reports it (local models do). Lets the UI show how much
+    /// of the context window is used. `None` on endpoints that don't report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_used: Option<f32>,
 }
 
 /// Captures `usage.prompt_tokens_details.cached_tokens` so [`Usage`] can flatten
@@ -502,6 +916,12 @@ struct WireUsage {
     total_tokens: u32,
     #[serde(default)]
     prompt_tokens_details: PromptTokensDetails,
+    /// Local backends (Lemonade/FastFlowLM) report generation speed here.
+    #[serde(default)]
+    decoding_speed_tps: Option<f32>,
+    /// Local backends report KV occupancy as a percentage (0..100).
+    #[serde(default)]
+    kv_token_occupancy_rate_percentage: Option<f32>,
 }
 
 impl From<WireUsage> for Usage {
@@ -511,6 +931,10 @@ impl From<WireUsage> for Usage {
             completion_tokens: wire.completion_tokens,
             total_tokens: wire.total_tokens,
             cached_tokens: wire.prompt_tokens_details.cached_tokens,
+            decoding_tps: wire.decoding_speed_tps.filter(|v| *v > 0.0),
+            context_used: wire
+                .kv_token_occupancy_rate_percentage
+                .map(|pct| (pct / 100.0).clamp(0.0, 1.0)),
         }
     }
 }
@@ -520,6 +944,18 @@ struct ChatRequest<'a> {
     model: &'a str,
     messages: &'a [WireMessage<'a>],
     stream: bool,
+    // OpenAI-compatible endpoints (Driva, Lemonade) only emit the final
+    // `usage` chunk during streaming when explicitly asked. Without this the
+    // per-turn token accounting is never reported and the session badge stays
+    // empty. Omitted entirely for non-streaming calls, where usage always
+    // comes back on the body.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
+}
+
+#[derive(Serialize)]
+struct StreamOptions {
+    include_usage: bool,
 }
 
 /// The exact shape the chat API expects (no local-only fields).
@@ -564,14 +1000,11 @@ struct ModelEntry {
 ///
 /// Layout: `<vault>/.agents/<agent-id>/`
 ///   - `memory.md`   — long-term memory, Markdown, user- and agent-editable
-///   - `history.json` — recent chat turns, trimmed to a bounded window
+///   - `history.json` — complete chat transcript, independent of model context
 #[derive(Debug, Clone)]
 pub struct AgentMemoryStore {
     root: PathBuf,
 }
-
-/// How many recent turns to keep on disk / replay into the model.
-pub const HISTORY_WINDOW: usize = 40;
 
 impl AgentMemoryStore {
     /// Roots the memory under the given vault directory's hidden `.agents` folder.
@@ -609,7 +1042,7 @@ impl AgentMemoryStore {
         Ok(())
     }
 
-    /// Loads the recent chat history (empty when absent or unreadable).
+    /// Loads the complete chat transcript (empty when absent or unreadable).
     pub fn load_history(&self, agent: Uuid) -> Vec<ChatMessage> {
         std::fs::read_to_string(self.history_path(agent))
             .ok()
@@ -617,16 +1050,12 @@ impl AgentMemoryStore {
             .unwrap_or_default()
     }
 
-    /// Persists the chat history, trimming to the most recent [`HISTORY_WINDOW`].
+    /// Persists every turn. Model context budgets and UI pagination must never
+    /// truncate the user's transcript.
     pub fn save_history(&self, agent: Uuid, history: &[ChatMessage]) -> AgentResult<()> {
         let dir = self.agent_dir(agent);
         std::fs::create_dir_all(&dir)?;
-        let trimmed: &[ChatMessage] = if history.len() > HISTORY_WINDOW {
-            &history[history.len() - HISTORY_WINDOW..]
-        } else {
-            history
-        };
-        let raw = serde_json::to_string_pretty(trimmed)
+        let raw = serde_json::to_string_pretty(history)
             .map_err(|error| AgentError::Config(error.to_string()))?;
         std::fs::write(self.history_path(agent), raw)?;
         Ok(())
@@ -728,19 +1157,54 @@ impl ToolCall {
     }
 }
 
+/// Returns the first balanced `{...}` slice of `s`, which must start with `{`.
+/// Tracks string literals and escapes so braces inside strings don't miscount.
+/// Returns `None` if the braces never balance.
+fn first_json_object(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&s[..=i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Parses a tool call from a model reply. The agent is instructed to answer
 /// with a single JSON object `{"tool":..,"account":..,"args":{..}}` (optionally
 /// fenced in ```json) when it wants to use a tool. Returns `None` for ordinary
 /// prose so normal replies are untouched.
 pub fn parse_tool_call(reply: &str) -> Option<ToolCall> {
     let trimmed = reply.trim();
-    // Accept a fenced block or a bare object; take the outermost {...}.
+    // Take the first balanced {...} object. Using the first complete object
+    // (rather than first '{' to last '}') tolerates a model that duplicates the
+    // JSON — a failure we've seen — where `{..}{..}` would otherwise be invalid.
     let start = trimmed.find('{')?;
-    let end = trimmed.rfind('}')?;
-    if end <= start {
-        return None;
-    }
-    let candidate = &trimmed[start..=end];
+    let candidate = first_json_object(&trimmed[start..])?;
     let value: serde_json::Value = serde_json::from_str(candidate).ok()?;
     let object = value.as_object()?;
     let tool = object.get("tool")?.as_str()?.trim().to_owned();
@@ -771,8 +1235,15 @@ pub fn parse_tool_call(reply: &str) -> Option<ToolCall> {
 
 /// Builds the "# Tools" section injected into the system prompt, describing the
 /// tools available to this agent and the JSON protocol to call them. `accounts`
-/// are the connected account labels the model can target.
-pub fn tools_prompt(tools: &[crate::plugins::ToolSpec], accounts: &[String]) -> Option<String> {
+/// are the connected account labels the model can target. `routines` are the
+/// agent's existing scheduled routines as `(title, cadence)` where `cadence` is
+/// a human description (e.g. "every 1440 minute(s)" or "daily at 08:00, 12:00"),
+/// so the model can update one instead of creating a duplicate.
+pub fn tools_prompt(
+    tools: &[crate::plugins::ToolSpec],
+    accounts: &[String],
+    routines: &[(String, String)],
+) -> Option<String> {
     let mut prompt = String::from(
         "# Tools\nYou can use tools. To call one, reply with ONLY a JSON object and nothing \
          else:\n{\"tool\":\"<name>\",\"account\":\"<email, optional>\",\"args\":{ ... }}\n\
@@ -792,6 +1263,13 @@ pub fn tools_prompt(tools: &[crate::plugins::ToolSpec], accounts: &[String]) -> 
     prompt.push_str(
         "- schedule_routine: save a recurring task you will run automatically on a schedule \
          (requires user approval)\n",
+    );
+    // Desktop notifications are always available and run immediately: the app
+    // shows a system notification badged with this agent's face.
+    prompt.push_str(
+        "- notify: show a desktop notification to the user (runs immediately). \
+         args: {title, message}. Use it to alert the user of something time-sensitive, or when \
+         a routine finds something worth surfacing even if the app is in the background.\n",
     );
     if !tools.is_empty() {
         prompt.push_str(
@@ -814,10 +1292,21 @@ pub fn tools_prompt(tools: &[crate::plugins::ToolSpec], accounts: &[String]) -> 
         );
     }
     prompt.push_str(
-        "schedule_routine args: {title, prompt, every_minutes} where every_minutes is the \
-         interval (e.g. 1440 for daily, 60 for hourly); 'prompt' is the instruction to run \
-         each time.\n",
+        "schedule_routine args: {title, prompt, every_minutes, daily_hours} — 'prompt' is the \
+         instruction to run each time. Choose ONE cadence: either every_minutes for a fixed \
+         interval (e.g. 1440 daily, 60 hourly), OR daily_hours as a list of local hours 0-23 to \
+         run at specific times of day (e.g. [8,12,16,18] runs at 08:00, 12:00, 16:00 and 18:00 \
+         and nothing overnight). Prefer daily_hours when the user names clock times. To change \
+         an existing routine (its cadence or instruction), call schedule_routine again with the \
+         SAME title — it updates that routine instead of creating a new one. Only use a new \
+         title for a genuinely new routine.\n",
     );
+    if !routines.is_empty() {
+        prompt.push_str("Existing routines (reuse the exact title to update one):\n");
+        for (title, cadence) in routines {
+            prompt.push_str(&format!("- \"{title}\" {cadence}\n"));
+        }
+    }
     if !accounts.is_empty() {
         prompt.push_str(&format!("Connected accounts: {}.\n", accounts.join(", ")));
     }
@@ -827,6 +1316,95 @@ pub fn tools_prompt(tools: &[crate::plugins::ToolSpec], accounts: &[String]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sse_parser_skips_ping_comments_and_coalesces_deltas() {
+        // Lemonade emits a `: ping` comment line before data; the parser must
+        // ignore it and merge consecutive content deltas into one chunk.
+        let mut buffer = String::from(
+            ": ping\n\n\
+             data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\
+             data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n",
+        );
+        let mut text = String::new();
+        let mut usage = None;
+        match parse_sse_lines(&mut buffer, &mut text, &mut usage) {
+            DrainResult::Delta(delta) => assert_eq!(delta, "Hello"),
+            other => panic!("expected a coalesced delta, got {other:?}"),
+        }
+        assert_eq!(text, "Hello");
+        assert!(usage.is_none());
+    }
+
+    #[test]
+    fn sse_parser_captures_final_usage_then_reports_done() {
+        // The final chunk carries usage (Driva-style); then `[DONE]` ends it.
+        let mut buffer = String::from(
+            "data: {\"choices\":[{\"delta\":{}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\
+             data: [DONE]\n",
+        );
+        let mut text = String::new();
+        let mut usage = None;
+        // First pass: no visible delta, but usage is captured; needs more.
+        assert!(matches!(
+            parse_sse_lines(&mut buffer, &mut text, &mut usage),
+            DrainResult::Done
+        ));
+        let usage = usage.expect("usage should be captured from the final chunk");
+        assert_eq!(usage.prompt_tokens, 10);
+        assert_eq!(usage.completion_tokens, 2);
+        assert_eq!(usage.total_tokens, 12);
+    }
+
+    #[test]
+    fn sse_parser_waits_for_partial_lines() {
+        // A half-received line must not be parsed until its newline arrives.
+        let mut buffer = String::from("data: {\"choices\":[{\"delta\":{\"content\":\"hi");
+        let mut text = String::new();
+        let mut usage = None;
+        assert!(matches!(
+            parse_sse_lines(&mut buffer, &mut text, &mut usage),
+            DrainResult::NeedMore
+        ));
+        assert!(text.is_empty());
+        // Completing the line then yields the delta.
+        buffer.push_str("\"}}]}\n");
+        match parse_sse_lines(&mut buffer, &mut text, &mut usage) {
+            DrainResult::Delta(delta) => assert_eq!(delta, "hi"),
+            other => panic!("expected the completed delta, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn usage_parses_local_backend_speed_and_context_fill() {
+        // A Lemonade/FastFlowLM-style usage object with generation speed and KV
+        // occupancy folds into Usage (percentage → 0..1 fraction).
+        let body = r#"{
+            "choices":[{"message":{"content":"hi"}}],
+            "usage":{
+                "prompt_tokens":9,"completion_tokens":5,"total_tokens":14,
+                "decoding_speed_tps":11.5,
+                "kv_token_occupancy_rate_percentage":42.0,
+                "prompt_tokens_details":{"cached_tokens":0}
+            }
+        }"#;
+        let parsed: ChatResponse = serde_json::from_str(body).unwrap();
+        let usage: Usage = parsed.usage.map(Usage::from).unwrap();
+        assert_eq!(usage.completion_tokens, 5);
+        assert_eq!(usage.decoding_tps, Some(11.5));
+        assert_eq!(usage.context_used, Some(0.42));
+    }
+
+    #[test]
+    fn usage_omits_local_fields_for_cloud_style_responses() {
+        // A plain OpenAI usage object has neither field; both stay None.
+        let body = r#"{"choices":[{"message":{"content":"ok"}}],
+            "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#;
+        let parsed: ChatResponse = serde_json::from_str(body).unwrap();
+        let usage: Usage = parsed.usage.map(Usage::from).unwrap();
+        assert_eq!(usage.decoding_tps, None);
+        assert_eq!(usage.context_used, None);
+    }
 
     #[test]
     fn inline_and_missing_env_credentials_resolve_predictably() {
@@ -880,7 +1458,21 @@ mod tests {
     }
 
     #[test]
-    fn memory_store_persists_memory_and_trims_history() {
+    fn is_local_detects_loopback_hosts_only() {
+        let make = |url: &str| Provider {
+            id: Uuid::nil(),
+            name: "x".to_owned(),
+            base_url: url.to_owned(),
+            credential: Credential::None,
+        };
+        assert!(make("http://localhost:13305/api/v1").is_local());
+        assert!(make("http://127.0.0.1:8317/v1").is_local());
+        assert!(!make("http://ai-server.netbird.driva.io:8317/v1").is_local());
+        assert!(!make("https://openrouter.ai/api/v1").is_local());
+    }
+
+    #[test]
+    fn memory_store_persists_memory_and_complete_history() {
         let dir = std::env::temp_dir().join(format!("notiz-agentmem-{}", Uuid::new_v4()));
         let store = AgentMemoryStore::at(&dir);
         let agent = Uuid::new_v4();
@@ -889,8 +1481,10 @@ mod tests {
         store.save_memory(agent, "User prefers pt-BR.").unwrap();
         assert_eq!(store.load_memory(agent), "User prefers pt-BR.");
 
+        // The full conversation is kept on disk (no 40-turn truncation), so a
+        // user can scroll back through everything after reopening the agent.
         let mut history = Vec::new();
-        for i in 0..(HISTORY_WINDOW + 5) {
+        for i in 0..5100 {
             history.push(ChatMessage {
                 role: ChatRole::User,
                 content: format!("msg {i}"),
@@ -900,8 +1494,9 @@ mod tests {
         }
         store.save_history(agent, &history).unwrap();
         let reloaded = store.load_history(agent);
-        assert_eq!(reloaded.len(), HISTORY_WINDOW);
-        assert_eq!(reloaded.last().unwrap().content, "msg 44");
+        assert_eq!(reloaded.len(), 5100);
+        assert_eq!(reloaded.first().unwrap().content, "msg 0");
+        assert_eq!(reloaded.last().unwrap().content, "msg 5099");
 
         store.forget(agent).unwrap();
         assert_eq!(store.load_memory(agent), "");
@@ -967,18 +1562,100 @@ mod tests {
     }
 
     #[test]
+    fn parse_tool_call_handles_duplicated_json_and_array_args() {
+        // The model sometimes emits the SAME object twice back to back; taking
+        // the first balanced {...} must still parse it (previously `{..}{..}`
+        // failed and silently fell through to prose — no routine confirmation).
+        let dup = concat!(
+            r#"{"tool":"schedule_routine","account":"a@b.com","args":{"title":"Resumo","daily_hours":[9,12,15,18]}}"#,
+            r#"{"tool":"schedule_routine","account":"a@b.com","args":{"title":"Resumo","daily_hours":[9,12,15,18]}}"#,
+        );
+        let call = parse_tool_call(dup).expect("duplicated JSON should still parse");
+        assert_eq!(call.tool, "schedule_routine");
+        assert_eq!(call.account.as_deref(), Some("a@b.com"));
+        assert_eq!(call.arg("title"), "Resumo");
+        // A JSON array arg is preserved as its compact text so downstream code
+        // (parse_daily_hours) can read the hours out of it.
+        assert_eq!(call.arg("daily_hours"), "[9,12,15,18]");
+    }
+
+    #[test]
     fn tools_prompt_lists_tools_and_marks_writes() {
         use crate::plugins;
         let gmail = plugins::spec(plugins::GMAIL_ID).unwrap();
-        let prompt = tools_prompt(&gmail.tools, &["me@driva.io".to_owned()]).unwrap();
+        let prompt = tools_prompt(&gmail.tools, &["me@driva.io".to_owned()], &[]).unwrap();
         assert!(prompt.contains("search_email"));
         assert!(prompt.contains("send_email"));
         assert!(prompt.contains("requires user approval"));
         assert!(prompt.contains("me@driva.io"));
         // schedule_routine is a built-in, so the prompt is non-empty even with
         // no plugin tools, and always advertises scheduling.
-        let base = tools_prompt(&[], &[]).unwrap();
+        let base = tools_prompt(&[], &[], &[]).unwrap();
         assert!(base.contains("schedule_routine"));
         assert!(!base.contains("search_email"));
+    }
+
+    #[test]
+    fn tools_prompt_lists_existing_routines_for_in_place_updates() {
+        // With no routines, the "Existing routines" block is absent.
+        let none = tools_prompt(&[], &[], &[]).unwrap();
+        assert!(!none.contains("Existing routines"));
+        // The prompt tells the model to reuse a title to update, not duplicate.
+        assert!(none.contains("SAME title"));
+        // Listing a routine surfaces its exact title and cadence.
+        let routines = vec![(
+            "Morning email digest".to_owned(),
+            "every 1440 minute(s)".to_owned(),
+        )];
+        let listed = tools_prompt(&[], &[], &routines).unwrap();
+        assert!(listed.contains("Existing routines"));
+        assert!(listed.contains("Morning email digest"));
+        assert!(listed.contains("1440 minute(s)"));
+    }
+
+    #[test]
+    fn daily_hours_schedule_picks_next_clock_time_and_skips_overnight() {
+        use chrono::{Datelike, Local, TimeZone, Timelike};
+        // A routine at 08:00, 12:00, 16:00, 18:00 local — never overnight.
+        let routine = Routine {
+            id: Uuid::new_v4(),
+            agent_id: Uuid::new_v4(),
+            title: "Inbox sweep".to_owned(),
+            prompt: "check email".to_owned(),
+            every_minutes: 0,
+            daily_hours: vec![8, 12, 16, 18],
+            enabled: true,
+            next_run: 0,
+        };
+        // From 09:30 local, the next slot is 12:00 the same day.
+        let from = Local
+            .with_ymd_and_hms(2026, 11, 9, 9, 30, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let next = routine.next_slot_after(from);
+        let next_dt = Local.timestamp_opt(next, 0).single().unwrap();
+        assert_eq!(next_dt.hour(), 12);
+        assert_eq!(next_dt.minute(), 0);
+
+        // From 20:00 (after the last slot), it wraps to 08:00 next day — not
+        // some overnight hour.
+        let late = Local
+            .with_ymd_and_hms(2026, 11, 9, 20, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        let wrapped = Local
+            .timestamp_opt(routine.next_slot_after(late), 0)
+            .single()
+            .unwrap();
+        assert_eq!(wrapped.hour(), 8);
+        assert_eq!(wrapped.day(), 10);
+
+        // cadence_label reads back the chosen times.
+        assert_eq!(
+            routine.cadence_label(),
+            "daily at 08:00, 12:00, 16:00, 18:00"
+        );
     }
 }
