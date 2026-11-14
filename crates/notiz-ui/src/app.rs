@@ -5372,10 +5372,13 @@ impl Notiz {
         }
         // Agent replies are Markdown: render bold/links/lists/tables instead of
         // showing the raw syntax. Reuses the note preview's selectable renderer.
+        // `[[wikilinks]]` the agent emits (e.g. Brain citations) are rewritten to
+        // clickable `notiz://` links first, so a cited note opens on click.
         // The renderer lays out with width(Fill), so the bubble must have a
         // definite width (Fill capped by max_width) — otherwise Fill collapses
         // to the minimum inside a shrink container and the reply looks narrow.
-        let document = selectable_preview::Document::parse(&message.content).view("");
+        let rendered = notiz_core::renderable_markdown(&message.content);
+        let document = selectable_preview::Document::parse(&rendered).view("");
         let bubble = container(document.map(Message::MarkdownLinkClicked))
             .padding([11, 15])
             .width(Fill)

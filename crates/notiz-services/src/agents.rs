@@ -1290,6 +1290,10 @@ pub fn tools_prompt(
              read_notes{doc_id} (reads a meeting's attached notes doc; use the doc_id shown \
              by list_events), create_event{summary,start,end} (RFC3339 times).\n",
         );
+        prompt.push_str(
+            "When your answer draws on a note you read, cite it in your reply with a \
+             [[Note Title]] wikilink so the user can click through to it.\n",
+        );
     }
     prompt.push_str(
         "schedule_routine args: {title, prompt, every_minutes, daily_hours} — 'prompt' is the \
@@ -1588,6 +1592,9 @@ mod tests {
         assert!(prompt.contains("send_email"));
         assert!(prompt.contains("requires user approval"));
         assert!(prompt.contains("me@driva.io"));
+        // When tools are present, the model is told to cite notes it reads with
+        // a clickable wikilink.
+        assert!(prompt.contains("[[Note Title]]"));
         // schedule_routine is a built-in, so the prompt is non-empty even with
         // no plugin tools, and always advertises scheduling.
         let base = tools_prompt(&[], &[], &[]).unwrap();
