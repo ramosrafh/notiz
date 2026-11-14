@@ -2560,6 +2560,21 @@ impl Notiz {
                     return Task::none();
                 }
                 self.chat_input.clear();
+                // Sending a new instruction supersedes any draft still awaiting
+                // approval (e.g. an email preview): drop the stale card so the
+                // model can re-draft from the refined request, and record that
+                // the user chose to adjust rather than send it.
+                if let Some(stale) = self.pending_tool.take() {
+                    self.chat_activity = None;
+                    if stale.plugin_id != "schedule_routine" {
+                        self.chat_messages.push(ChatMessage {
+                            role: ChatRole::User,
+                            content: "[tool declined by user]".to_owned(),
+                            at: None,
+                            usage: None,
+                        });
+                    }
+                }
                 self.chat_messages
                     .push(ChatMessage::now(ChatRole::User, prompt));
                 self.tool_depth = 0;
@@ -10788,6 +10803,54 @@ mod tests {
         assert!(built[0].content.starts_with("Conversation summary so far:"));
         assert!(!built.iter().any(|m| m.content == "first question"));
         assert!(built.iter().any(|m| m.content == "second answer"));
+    }
+
+    #[test]
+    fn sending_a_new_message_discards_a_pending_draft_without_a_visible_bubble() {
+        let mut workspace = TestWorkspace::new();
+        let app = &mut workspace.app;
+        let agent = Uuid::new_v4();
+        app.agent_config.agents.push(Agent {
+            id: agent,
+            name: "Tester".to_owned(),
+            provider_id: Uuid::nil(),
+            model: String::new(),
+            role: String::new(),
+            icon: "0".to_owned(),
+            color: String::new(),
+            memory_enabled: false,
+            enabled_plugins: Vec::new(),
+            team_id: None,
+            can_delegate: false,
+        });
+        app.chat_agent = Some(agent);
+        // A draft email is sitting in the approval card.
+        app.pending_tool = Some(PendingTool {
+            agent_id: agent,
+            plugin_id: "gmail".to_owned(),
+            account_id: Uuid::nil(),
+            account_label: "me@example.com".to_owned(),
+            call: notiz_services::agents::ToolCall {
+                tool: "send_email".to_owned(),
+                account: None,
+                args: [("to".to_owned(), "x@y.z".to_owned())]
+                    .into_iter()
+                    .collect(),
+            },
+        });
+        // The user types a refinement instead of approving.
+        app.chat_input = "make it shorter".to_owned();
+        let _ = app.update(Message::SendChat);
+        // The stale card is gone and nothing is left awaiting approval.
+        assert!(app.pending_tool.is_none());
+        // The decline is recorded internally (not a visible bubble), and the
+        // new instruction is the last turn.
+        assert!(
+            app.chat_messages
+                .iter()
+                .any(|m| m.content == "[tool declined by user]" && is_internal_message(m))
+        );
+        assert_eq!(app.chat_messages.last().unwrap().content, "make it shorter");
     }
 
     #[test]
