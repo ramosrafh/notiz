@@ -426,6 +426,9 @@ enum Message {
     /// A suggested follow-up chip was tapped: put it in the composer and focus
     /// it so the user can edit or send.
     UseSuggestion(String),
+    /// A file was dropped onto the window while the agent chat is open: read a
+    /// text attachment into the composer so the agent can work with it.
+    ChatFileDropped(std::path::PathBuf),
     /// Background auto-compaction finished: fold older turns into a summary.
     /// Carries the agent, the summary text, and how many leading turns it
     /// replaces (so edits that arrived meanwhile are preserved).
@@ -2617,6 +2620,22 @@ impl Notiz {
             Message::UseSuggestion(prompt) => {
                 self.chat_input = prompt;
                 return iced::widget::operation::focus(chat_input_id());
+            }
+            Message::ChatFileDropped(path) => {
+                // Only meaningful on the agent chat screen; ignore drops elsewhere.
+                if self.app_view != AppView::Agents {
+                    return Task::none();
+                }
+                match read_text_attachment(&path) {
+                    Ok(block) => {
+                        if !self.chat_input.is_empty() && !self.chat_input.ends_with('\n') {
+                            self.chat_input.push_str("\n\n");
+                        }
+                        self.chat_input.push_str(&block);
+                        return iced::widget::operation::focus(chat_input_id());
+                    }
+                    Err(error) => self.status = error,
+                }
             }
             Message::ChatStream(responder, event) => {
                 use notiz_services::agents::StreamEvent;
@@ -5152,12 +5171,15 @@ impl Notiz {
             .padding([8, 24]);
 
         let can_send = active.is_some() && !self.chat_sending;
-        let mut input = text_input("Message the agent…", &self.chat_input)
-            .id(chat_input_id())
-            .on_input(Message::ChatInputChanged)
-            .padding([12, 18])
-            .size(15)
-            .style(theme::pill_input);
+        let mut input = text_input(
+            "Message the agent… (drop a text file to attach)",
+            &self.chat_input,
+        )
+        .id(chat_input_id())
+        .on_input(Message::ChatInputChanged)
+        .padding([12, 18])
+        .size(15)
+        .style(theme::pill_input);
         if can_send {
             input = input.on_submit(Message::SendChat);
         }
@@ -10169,6 +10191,30 @@ fn internal_link_target(uri: &str) -> Option<String> {
         .map(|target| target.replace("%20", " "))
 }
 
+/// Reads a dropped file as a text attachment for the composer. Rejects files
+/// that are too large or not UTF-8 text (e.g. images, PDFs), since the chat
+/// endpoints we target take plain text only. Returns a fenced block labelled
+/// with the file name so the agent knows what it is looking at.
+fn read_text_attachment(path: &std::path::Path) -> Result<String, String> {
+    const MAX_BYTES: u64 = 256 * 1024;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_owned());
+    let size = std::fs::metadata(path)
+        .map_err(|error| format!("Could not open {name}: {error}"))?
+        .len();
+    if size > MAX_BYTES {
+        return Err(format!("{name} is too large to attach (max 256 KB)"));
+    }
+    let bytes = std::fs::read(path).map_err(|error| format!("Could not read {name}: {error}"))?;
+    let content = String::from_utf8(bytes).map_err(|_| format!("{name} is not a text file"))?;
+    Ok(format!(
+        "Attached file `{name}`:\n```\n{}\n```",
+        content.trim_end()
+    ))
+}
+
 fn window_events(
     event: iced::Event,
     status: iced::event::Status,
@@ -10177,6 +10223,9 @@ fn window_events(
     match event {
         iced::Event::Window(iced::window::Event::CloseRequested) => {
             Some(Message::CloseWindow(window))
+        }
+        iced::Event::Window(iced::window::Event::FileDropped(path)) => {
+            Some(Message::ChatFileDropped(path))
         }
         iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
             Some(Message::SidebarCursorMoved(position.x, position.y))
@@ -10823,6 +10872,22 @@ mod tests {
         // The pre-summary turns are gone; the post-summary turn survives.
         assert!(built.iter().any(|m| m.content == "new question"));
         assert!(!built.iter().any(|m| m.content == "old question"));
+    }
+
+    #[test]
+    fn text_attachment_reads_and_fences_but_rejects_binary() {
+        let dir = std::env::temp_dir().join(format!("notiz-attach-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = dir.join("notes.md");
+        std::fs::write(&text, "# Title\nbody\n").unwrap();
+        let block = read_text_attachment(&text).unwrap();
+        assert!(block.contains("Attached file `notes.md`"));
+        assert!(block.contains("# Title\nbody"));
+        // Invalid UTF-8 is refused rather than corrupting the composer.
+        let binary = dir.join("blob.bin");
+        std::fs::write(&binary, [0xff, 0xfe, 0x00, 0x01]).unwrap();
+        assert!(read_text_attachment(&binary).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
