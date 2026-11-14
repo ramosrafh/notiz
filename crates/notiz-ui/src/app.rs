@@ -423,6 +423,9 @@ enum Message {
     RunRoutine(Uuid),
     ChatInputChanged(String),
     SendChat,
+    /// A suggested follow-up chip was tapped: put it in the composer and focus
+    /// it so the user can edit or send.
+    UseSuggestion(String),
     /// Background auto-compaction finished: fold older turns into a summary.
     /// Carries the agent, the summary text, and how many leading turns it
     /// replaces (so edits that arrived meanwhile are preserved).
@@ -841,6 +844,34 @@ fn plain_preview(content: &str) -> String {
 fn is_silent_reply(content: &str) -> bool {
     let content = content.trim();
     content.is_empty() || content == "[NO_UPDATE]"
+}
+
+/// Splits a trailing `Follow-ups: a | b | c` line off an assistant reply.
+/// Returns the body with that line removed and up to three suggestion strings.
+/// The model is *invited* to add this line but isn't required to, so most
+/// replies return an empty suggestion list and render unchanged.
+fn split_followups(content: &str) -> (&str, Vec<String>) {
+    // Only the very last non-empty line may be the follow-ups marker, so a reply
+    // that merely discusses "follow-ups" mid-text is never misparsed.
+    let trimmed = content.trim_end();
+    let line_start = trimmed.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let last = trimmed[line_start..].trim_start();
+    let rest = last
+        .strip_prefix("Follow-ups:")
+        .or_else(|| last.strip_prefix("Follow-ups："));
+    let Some(rest) = rest else {
+        return (content, Vec::new());
+    };
+    let suggestions: Vec<String> = rest
+        .split('|')
+        .map(|s| s.trim().trim_matches(['-', '•', '*', ' ']).to_owned())
+        .filter(|s| !s.is_empty())
+        .take(3)
+        .collect();
+    if suggestions.is_empty() {
+        return (content, Vec::new());
+    }
+    (content[..line_start].trim_end(), suggestions)
 }
 
 fn is_internal_message(message: &ChatMessage) -> bool {
@@ -2583,6 +2614,10 @@ impl Notiz {
                 self.chat_at_bottom = true;
                 return Task::batch([scroll_chat_to_bottom(), self.fire_completion(agent_id)]);
             }
+            Message::UseSuggestion(prompt) => {
+                self.chat_input = prompt;
+                return iced::widget::operation::focus(chat_input_id());
+            }
             Message::ChatStream(responder, event) => {
                 use notiz_services::agents::StreamEvent;
                 // Ignore late events for an agent whose chat is no longer open.
@@ -3590,6 +3625,18 @@ impl Notiz {
                  reply with exactly [NO_UPDATE] and do not call notify. Never send an empty note, \
                  a placeholder, or a message saying there is nothing new. If a tool fails, \
                  report the failure honestly; do not treat it as an empty result.",
+            ));
+        } else {
+            // Interactive turn: invite (don't require) up to three short follow-up
+            // questions on a final `Follow-ups:` line. The UI strips that line and
+            // renders the items as tappable chips.
+            messages.push(ChatMessage::now(
+                ChatRole::System,
+                "When it would genuinely help the user go deeper, you may end your reply with a \
+                 single final line formatted exactly as `Follow-ups: question one | question two \
+                 | question three` (up to three short, specific suggestions, separated by `|`). \
+                 Omit the line entirely when no useful follow-up exists. Never mention this \
+                 mechanism in your prose.",
             ));
         }
         messages.extend(build_context(&self.chat_messages, &messages));
@@ -5074,6 +5121,31 @@ impl Notiz {
         if self.chat_sending && !streaming_visible {
             log = log.push(self.thinking_bubble(active));
         }
+        // Suggested follow-ups: if the latest reply ended with a `Follow-ups:`
+        // line, show its items as tappable chips under the conversation. Hidden
+        // while a reply is in flight so they don't flicker mid-stream.
+        if !self.chat_sending
+            && let Some(last) = self
+                .chat_messages
+                .iter()
+                .rev()
+                .find(|m| !is_internal_message(m))
+            && last.role == ChatRole::Assistant
+        {
+            let (_, suggestions) = split_followups(&last.content);
+            if !suggestions.is_empty() {
+                let mut chips = row![].spacing(8);
+                for suggestion in suggestions {
+                    chips = chips.push(
+                        button(text(suggestion.clone()).size(13).color(TEXT))
+                            .on_press(Message::UseSuggestion(suggestion))
+                            .padding([8, 14])
+                            .style(theme::ghost_button),
+                    );
+                }
+                log = log.push(chips.wrap());
+            }
+        }
         // Center the conversation column with a comfortable max width.
         let centered_log = container(container(log).max_width(860.0).width(Fill))
             .center_x(Fill)
@@ -5377,7 +5449,10 @@ impl Notiz {
         // The renderer lays out with width(Fill), so the bubble must have a
         // definite width (Fill capped by max_width) — otherwise Fill collapses
         // to the minimum inside a shrink container and the reply looks narrow.
-        let rendered = notiz_core::renderable_markdown(&message.content);
+        // Strip a trailing `Follow-ups:` line (rendered separately as chips) so
+        // it never shows as raw text inside the reply.
+        let (body_text, _) = split_followups(&message.content);
+        let rendered = notiz_core::renderable_markdown(body_text);
         let document = selectable_preview::Document::parse(&rendered).view("");
         let bubble = container(document.map(Message::MarkdownLinkClicked))
             .padding([11, 15])
@@ -10748,6 +10823,23 @@ mod tests {
         // The pre-summary turns are gone; the post-summary turn survives.
         assert!(built.iter().any(|m| m.content == "new question"));
         assert!(!built.iter().any(|m| m.content == "old question"));
+    }
+
+    #[test]
+    fn followups_split_only_from_a_trailing_marker_line() {
+        // A reply with a trailing marker: the body loses it, chips get the items.
+        let (body, chips) =
+            split_followups("Here is the summary.\nFollow-ups: What next? | Show the PDI | ");
+        assert_eq!(body, "Here is the summary.");
+        assert_eq!(chips, vec!["What next?", "Show the PDI"]);
+        // No marker: content is returned unchanged with no chips.
+        let (body, chips) = split_followups("Just a normal answer about follow-ups in general.");
+        assert_eq!(body, "Just a normal answer about follow-ups in general.");
+        assert!(chips.is_empty());
+        // Marker present but empty after it: not treated as a follow-ups line.
+        let (body, chips) = split_followups("Answer.\nFollow-ups:   ");
+        assert_eq!(body, "Answer.\nFollow-ups:   ");
+        assert!(chips.is_empty());
     }
 
     #[test]
