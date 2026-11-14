@@ -1288,7 +1288,11 @@ pub fn tools_prompt(
              send_email{to,subject,body}, list_events{max,days_back} (days_back looks that \
              many days into the past, default 7, for finished meetings), \
              read_notes{doc_id} (reads a meeting's attached notes doc; use the doc_id shown \
-             by list_events), create_event{summary,start,end} (RFC3339 times).\n",
+             by list_events), create_event{summary,start,end} (RFC3339 times). \
+             list_spaces{} (ClickUp: lists workspaces/spaces/folders/lists with their ids — \
+             call this first to discover a list_id or task_id), list_tasks{list_id,max}, \
+             search_tasks{query,max}, read_task{task_id}, create_task{list_id,name,description}, \
+             comment_task{task_id,text}.\n",
         );
         prompt.push_str(
             "When your answer draws on a note you read, cite it in your reply with a \

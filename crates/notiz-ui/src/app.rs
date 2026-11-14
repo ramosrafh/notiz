@@ -520,6 +520,10 @@ enum Message {
     ConnectPlugin(String),
     /// Result of the OAuth loopback flow: (plugin id, Ok(account) | Err).
     PluginConnected(String, Result<ConnectedAccount, String>),
+    /// Edits the draft API key for an `AuthKind::ApiKey` plugin (plugin id, key).
+    PluginApiKey(String, String),
+    /// Validates and saves a pasted API key (plugin id).
+    ConnectApiKey(String),
     DisconnectPlugin(String, Uuid),
     ToggleAgentPlugin(String, bool),
 }
@@ -714,6 +718,9 @@ struct Notiz {
     source_editor: Option<SourceEditor>,
     /// Plugin id whose OAuth sign-in is currently in flight (browser open).
     connecting_plugin: Option<String>,
+    /// Draft API keys being typed for `AuthKind::ApiKey` plugins, by plugin id.
+    /// Not persisted — the key moves to the durable store once validated.
+    plugin_api_key: std::collections::HashMap<String, String>,
     /// Draft name for creating a team in Settings → Teams.
     team_name_input: String,
     /// Multiline editor backing the agent's "function / role" field.
@@ -1223,6 +1230,7 @@ impl Notiz {
                 settings_tab: SettingsTab::Sources,
                 source_editor: None,
                 connecting_plugin: None,
+                plugin_api_key: std::collections::HashMap::new(),
                 team_name_input: String::new(),
                 agent_role: text_editor::Content::new(),
                 model_options: combo_box::State::new(Vec::new()),
@@ -3387,9 +3395,43 @@ impl Notiz {
                         state.accounts.retain(|a| a.label != account.label);
                         state.accounts.push(account);
                         self.status = format!("Connected {label}.");
+                        self.plugin_api_key.remove(&id);
                         self.persist_agents();
                     }
                     Err(error) => self.status = format!("Sign-in failed: {error}"),
+                }
+            }
+            Message::PluginApiKey(id, value) => {
+                self.plugin_api_key.insert(id, value);
+            }
+            Message::ConnectApiKey(id) => {
+                let key = self
+                    .plugin_api_key
+                    .get(&id)
+                    .map(|k| k.trim().to_owned())
+                    .unwrap_or_default();
+                if key.is_empty() {
+                    self.status = "Paste your ClickUp API key first.".to_owned();
+                } else if self.connecting_plugin.as_deref() == Some(id.as_str()) {
+                    // A validation is already in flight; ignore the double press.
+                } else {
+                    self.connecting_plugin = Some(id.clone());
+                    self.status = "Validating API key…".to_owned();
+                    let plugin_id = id.clone();
+                    return Task::perform(
+                        async move {
+                            let label = notiz_services::clickup::validate_key(&key).await?;
+                            let account = ConnectedAccount::new(label);
+                            notiz_services::oauth::store_api_key(account.id, &key)?;
+                            Ok::<ConnectedAccount, notiz_services::agents::AgentError>(account)
+                        },
+                        move |result| {
+                            Message::PluginConnected(
+                                plugin_id.clone(),
+                                result.map_err(|error| error.to_string()),
+                            )
+                        },
+                    );
                 }
             }
             Message::DisconnectPlugin(id, account) => {
@@ -4112,6 +4154,18 @@ impl Notiz {
                 self.apply_snapshot(snapshot);
             }
             return Task::done(Message::ToolFinished(agent_id, Ok(output)));
+        }
+        // ClickUp authenticates with a stored API key (not OAuth): dispatch by
+        // the connected account id, which keys the saved key.
+        if pending.plugin_id == plugins::CLICKUP_ID {
+            self.chat_sending = true;
+            self.chat_activity = Some("Consulting ClickUp…".to_owned());
+            return Task::perform(
+                notiz_services::clickup::run_tool(pending.account_id, pending.call),
+                move |result| {
+                    Message::ToolFinished(agent_id, result.map_err(|error| error.to_string()))
+                },
+            );
         }
         let Some(state) = self.agent_config.plugin(&pending.plugin_id) else {
             return Task::none();
@@ -6641,6 +6695,75 @@ impl Notiz {
                 .align_y(iced::Alignment::Center);
 
                 card = card.push(id_input).push(secret_input);
+                if state.is_connected() {
+                    card = card.push(accounts);
+                }
+                card = card.push(connect);
+            }
+
+            if enabled && spec.needs_api_key() {
+                let draft = self.plugin_api_key.get(&id).cloned().unwrap_or_default();
+                let key_input = text_input("API key", &draft)
+                    .on_input({
+                        let id = id.clone();
+                        move |value| Message::PluginApiKey(id.clone(), value)
+                    })
+                    .secure(true)
+                    .padding(9)
+                    .size(12)
+                    .style(theme::input);
+
+                // Connected accounts, each removable.
+                let mut accounts = column![].spacing(6);
+                for account in &state.accounts {
+                    let pid = id.clone();
+                    let aid = account.id;
+                    accounts = accounts.push(
+                        row![
+                            lucide_icon("\u{E124}").size(12).color(SUCCESS),
+                            text(account.label.clone()).size(12).color(TEXT).width(Fill),
+                            button(text("Disconnect").size(11))
+                                .on_press(Message::DisconnectPlugin(pid, aid))
+                                .padding([5, 10])
+                                .style(theme::ghost_button),
+                        ]
+                        .spacing(8)
+                        .align_y(iced::Alignment::Center),
+                    );
+                }
+
+                let connecting = self.connecting_plugin.as_deref() == Some(id.as_str());
+                let connect_label = if connecting {
+                    "Validating…"
+                } else if state.is_connected() {
+                    "Replace API key"
+                } else {
+                    "Connect"
+                };
+                let mut connect_button = button(
+                    row![
+                        lucide_icon("\u{E081}").size(12),
+                        text(connect_label).size(12)
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center),
+                )
+                .padding([7, 14])
+                .style(theme::primary_button);
+                if !connecting && !draft.trim().is_empty() {
+                    connect_button = connect_button.on_press(Message::ConnectApiKey(id.clone()));
+                }
+                let connect = row![
+                    text("Create a personal token in ClickUp → Settings → Apps.")
+                        .size(10)
+                        .color(DIM)
+                        .width(Fill),
+                    connect_button,
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center);
+
+                card = card.push(key_input);
                 if state.is_connected() {
                     card = card.push(accounts);
                 }
@@ -9597,6 +9720,7 @@ fn plugin_brand(id: &str) -> Color {
     match id {
         plugins::GMAIL_ID => Color::from_rgb(0.92, 0.26, 0.21), // Gmail red
         plugins::CALENDAR_ID => Color::from_rgb(0.26, 0.52, 0.96), // Google blue
+        plugins::CLICKUP_ID => Color::from_rgb(0.54, 0.19, 0.99), // ClickUp purple
         plugins::BRAIN_ID => INDIGO,
         _ => INDIGO,
     }
@@ -9611,6 +9735,7 @@ fn plugin_glyph<'a>(id: &str, size: f32, color: Color) -> Element<'a, Message> {
     let brand: Option<(&'static [u8], f32)> = match id {
         plugins::GMAIL_ID => Some((include_bytes!("../assets/gmail.svg"), 1.0)),
         plugins::CALENDAR_ID => Some((include_bytes!("../assets/google_calendar.svg"), 0.82)),
+        plugins::CLICKUP_ID => Some((include_bytes!("../assets/clickup.svg"), 0.9)),
         _ => None,
     };
     if let Some((bytes, scale)) = brand {

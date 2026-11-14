@@ -286,6 +286,19 @@ pub fn forget_refresh_token(account_id: Uuid) {
     }
 }
 
+/// Stores a bare API key (ClickUp and other `AuthKind::ApiKey` plugins) in the
+/// same durable `chmod 600` file store used for refresh tokens, keyed by the
+/// connected account's id. Reuses the token file so disconnect logic is shared.
+pub fn store_api_key(account_id: Uuid, key: &str) -> AgentResult<()> {
+    store_refresh_token(account_id, key.trim())
+}
+
+/// Loads a previously stored API key, or `None` when the account is not
+/// connected.
+pub fn load_api_key(account_id: Uuid) -> AgentResult<Option<String>> {
+    load_refresh_token(account_id)
+}
+
 /// Scratch override for tests/smoke; when set, the keyring is bypassed.
 fn file_store_dir() -> Option<PathBuf> {
     std::env::var_os("NOTIZ_OAUTH_DIR").map(PathBuf::from)

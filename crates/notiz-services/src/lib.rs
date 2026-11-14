@@ -6,6 +6,7 @@ use std::{
 
 pub mod agents;
 pub mod brain;
+pub mod clickup;
 pub mod dictation;
 pub mod google;
 pub mod notify;

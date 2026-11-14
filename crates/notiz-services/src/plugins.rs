@@ -19,6 +19,8 @@ use uuid::Uuid;
 /// catalog can grow without breaking saved configs.
 pub const GMAIL_ID: &str = "google_gmail";
 pub const CALENDAR_ID: &str = "google_calendar";
+/// ClickUp (tasks). Authenticates with a personal API token the user pastes.
+pub const CLICKUP_ID: &str = "clickup";
 /// Local plugin: lets an agent read, search and create notes in the vault
 /// ("the brain"). No authentication — it acts on the open vault directly.
 pub const BRAIN_ID: &str = "notiz_brain";
@@ -84,6 +86,11 @@ impl PluginSpec {
     /// Whether this plugin needs an OAuth "Connect" step.
     pub fn needs_oauth(&self) -> bool {
         matches!(self.auth, AuthKind::OAuth2 { .. })
+    }
+
+    /// Whether this plugin authenticates with a pasted API key.
+    pub fn needs_api_key(&self) -> bool {
+        matches!(self.auth, AuthKind::ApiKey)
     }
 
     /// The OAuth scopes, if any.
@@ -229,6 +236,43 @@ pub fn builtin() -> Vec<PluginSpec> {
                 ToolSpec::write("update_event", "Update an event (requires approval)."),
             ],
         },
+        PluginSpec {
+            id: CLICKUP_ID.to_owned(),
+            name: "ClickUp".to_owned(),
+            description:
+                "See your ClickUp tasks and (with approval) create tasks or post comments."
+                    .to_owned(),
+            icon: "\u{E13D}".to_owned(),
+            auth: AuthKind::ApiKey,
+            tools: vec![
+                ToolSpec::read(
+                    "list_tasks",
+                    "List tasks in a ClickUp list by list_id (args: list_id).",
+                ),
+                ToolSpec::read(
+                    "search_tasks",
+                    "Search your tasks across the workspace by text (args: query, max).",
+                ),
+                ToolSpec::read(
+                    "read_task",
+                    "Read a single task by task_id (args: task_id).",
+                ),
+                ToolSpec::read(
+                    "list_spaces",
+                    "List the workspaces, spaces, folders and lists you can reach (ids to use \
+                     with the other tools).",
+                ),
+                ToolSpec::write(
+                    "create_task",
+                    "Create a task in a list (requires approval). args: list_id, name, \
+                     description (optional).",
+                ),
+                ToolSpec::write(
+                    "comment_task",
+                    "Post a comment on a task (requires approval). args: task_id, text.",
+                ),
+            ],
+        },
     ]
 }
 
@@ -296,9 +340,10 @@ impl PluginState {
         !self.client_id.trim().is_empty() && !self.client_secret.trim().is_empty()
     }
 
-    /// Ready to use: enabled and (if it needs OAuth) at least one account.
+    /// Ready to use: enabled and (if it needs credentials) connected.
     pub fn is_ready(&self, spec: &PluginSpec) -> bool {
-        self.enabled && (!spec.needs_oauth() || self.is_connected())
+        let needs_connection = spec.needs_oauth() || spec.needs_api_key();
+        self.enabled && (!needs_connection || self.is_connected())
     }
 }
 
@@ -309,7 +354,7 @@ mod tests {
     #[test]
     fn catalog_has_google_plugins_with_tools_and_oauth() {
         let catalog = builtin();
-        assert_eq!(catalog.len(), 3);
+        assert_eq!(catalog.len(), 4);
         let brain = spec(BRAIN_ID).unwrap();
         assert!(!brain.needs_oauth());
         assert!(matches!(brain.auth, AuthKind::None));
@@ -335,6 +380,32 @@ mod tests {
                 .any(|tool| tool.name == "search_email" && !tool.write)
         );
         assert!(spec("does_not_exist").is_none());
+    }
+
+    #[test]
+    fn clickup_uses_an_api_key_and_gates_writes() {
+        let clickup = spec(CLICKUP_ID).unwrap();
+        assert!(clickup.needs_api_key());
+        assert!(!clickup.needs_oauth());
+        assert!(matches!(clickup.auth, AuthKind::ApiKey));
+        assert!(
+            clickup
+                .tools
+                .iter()
+                .any(|tool| tool.name == "create_task" && tool.write)
+        );
+        assert!(
+            clickup
+                .tools
+                .iter()
+                .any(|tool| tool.name == "list_tasks" && !tool.write)
+        );
+        // An API-key plugin is only ready once a key is connected.
+        let mut state = PluginState::new(CLICKUP_ID);
+        state.enabled = true;
+        assert!(!state.is_ready(&clickup));
+        state.accounts.push(ConnectedAccount::new("ClickUp"));
+        assert!(state.is_ready(&clickup));
     }
 
     #[test]
