@@ -238,52 +238,66 @@ fn open_browser(url: &str) {
     let _ = std::process::Command::new(program).arg(url).spawn();
 }
 
-// --- token storage (keyring with a chmod 600 file fallback) ------------------
+// --- token storage (durable chmod 600 file, with keyring legacy migration) ---
+//
+// The refresh token is kept in a `chmod 600` file under the config dir. We used
+// to store it in the Secret Service (gnome-keyring) first, but that proved
+// fragile: when the keyring is locked, not yet unlocked, or only offers a
+// volatile session collection at the moment we write, `set_password` does not
+// persist durably — so the token silently vanishes and the account reports as
+// "disconnected" on the next launch. A plain file is immune to all of that
+// (the approach gcloud/gh take). Any token found in the old keyring entry is
+// migrated to the file on first read.
 
 const KEYRING_SERVICE: &str = "dev.notiz.Notiz.oauth";
 
 fn store_refresh_token(account_id: Uuid, token: &str) -> AgentResult<()> {
-    if let Some(dir) = file_store_dir() {
-        return write_token_file(&dir, account_id, token);
-    }
-    match keyring::Entry::new(KEYRING_SERVICE, &account_id.to_string()) {
-        Ok(entry) if entry.set_password(token).is_ok() => Ok(()),
-        // Keyring unavailable (e.g. no Secret Service): fall back to a file.
-        _ => write_token_file(&config_store_dir()?, account_id, token),
-    }
+    write_token_file(&active_store_dir()?, account_id, token)
 }
 
 fn load_refresh_token(account_id: Uuid) -> AgentResult<Option<String>> {
-    if let Some(dir) = file_store_dir() {
-        return read_token_file(&dir, account_id);
+    let dir = active_store_dir()?;
+    if let Some(token) = read_token_file(&dir, account_id)? {
+        return Ok(Some(token));
     }
-    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &account_id.to_string()) {
-        match entry.get_password() {
-            Ok(token) => return Ok(Some(token)),
-            Err(keyring::Error::NoEntry) => {}
-            Err(_) => {}
-        }
+    // Migrate a token left behind in the legacy keyring entry (skipped when a
+    // scratch override is active, so tests/smoke never touch the real keyring).
+    if file_store_dir().is_none()
+        && let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &account_id.to_string())
+        && let Ok(token) = entry.get_password()
+    {
+        // Persist to the durable store so we never depend on the keyring again.
+        let _ = write_token_file(&dir, account_id, &token);
+        return Ok(Some(token));
     }
-    read_token_file(&config_store_dir()?, account_id)
+    Ok(None)
 }
 
 /// Removes a stored refresh token (best-effort; used on disconnect).
 pub fn forget_refresh_token(account_id: Uuid) {
-    if let Some(dir) = file_store_dir() {
+    if let Ok(dir) = active_store_dir() {
         let _ = std::fs::remove_file(token_file(&dir, account_id));
-        return;
     }
-    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &account_id.to_string()) {
+    // Also clear any legacy keyring entry so a disconnect is complete.
+    if file_store_dir().is_none()
+        && let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &account_id.to_string())
+    {
         let _ = entry.delete_credential();
-    }
-    if let Ok(dir) = config_store_dir() {
-        let _ = std::fs::remove_file(token_file(&dir, account_id));
     }
 }
 
 /// Scratch override for tests/smoke; when set, the keyring is bypassed.
 fn file_store_dir() -> Option<PathBuf> {
     std::env::var_os("NOTIZ_OAUTH_DIR").map(PathBuf::from)
+}
+
+/// The directory tokens are read from and written to: the scratch override when
+/// set, otherwise the per-user config dir.
+fn active_store_dir() -> AgentResult<PathBuf> {
+    match file_store_dir() {
+        Some(dir) => Ok(dir),
+        None => config_store_dir(),
+    }
 }
 
 fn config_store_dir() -> AgentResult<PathBuf> {
