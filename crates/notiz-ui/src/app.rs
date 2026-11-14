@@ -846,7 +846,10 @@ fn plain_preview(content: &str) -> String {
 /// Empty legacy replies are hidden too (the Markdown viewer calls them "Empty note").
 fn is_silent_reply(content: &str) -> bool {
     let content = content.trim();
-    content.is_empty() || content == "[NO_UPDATE]"
+    // The model is told to reply "[NO_UPDATE]" when a routine found nothing, but
+    // it often appends a sentence ("[NO_UPDATE] Nothing new…"). Treat any reply
+    // that leads with the marker as silent so it never surfaces as a bubble.
+    content.is_empty() || content.starts_with("[NO_UPDATE]")
 }
 
 /// Splits a trailing `Follow-ups: a | b | c` line off an assistant reply.
@@ -10761,7 +10764,12 @@ mod tests {
         assert!(app.typing.is_none());
         assert!(is_internal_message(&app.chat_messages[0]));
         assert_eq!(app.chat_messages[0].usage, Some(usage));
-        for content in ["", " \n\t", "[NO_UPDATE]"] {
+        for content in [
+            "",
+            " \n\t",
+            "[NO_UPDATE]",
+            "[NO_UPDATE] Não encontrei novas respostas.",
+        ] {
             assert!(is_internal_message(&ChatMessage::now(
                 ChatRole::Assistant,
                 content
