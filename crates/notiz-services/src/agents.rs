@@ -1248,7 +1248,10 @@ pub fn tools_prompt(
         "# Tools\nYou can use tools. To call one, reply with ONLY a JSON object and nothing \
          else:\n{\"tool\":\"<name>\",\"account\":\"<email, optional>\",\"args\":{ ... }}\n\
          After a tool runs you receive its result; then reply to the user in plain language. \
-         Call a tool only when it is actually needed.\n\nAvailable tools:\n",
+         Call a tool only when it is actually needed. When the user asks for data a tool below \
+         can fetch (email, calendar, tasks, notes), CALL the tool — do not claim you lack \
+         access or ask the user to paste the data. If a tool returns an error, report that \
+         specific error, not a generic \"unavailable\".\n\nAvailable tools:\n",
     );
     for tool in tools {
         let gate = if tool.write {
@@ -1269,7 +1272,11 @@ pub fn tools_prompt(
     prompt.push_str(
         "- notify: show a desktop notification to the user (runs immediately). \
          args: {title, message}. Use it to alert the user of something time-sensitive, or when \
-         a routine finds something worth surfacing even if the app is in the background.\n",
+         a routine finds something worth surfacing even if the app is in the background. \
+         After calling notify, do NOT also write a chat message announcing that you notified \
+         the user (no \"Notification sent\" / \"Notificação enviada\"). Either answer their \
+         actual question, or — if the notification was the whole point — reply with exactly \
+         [NO_UPDATE] so nothing extra shows in the chat.\n",
     );
     if !tools.is_empty() {
         prompt.push_str(
