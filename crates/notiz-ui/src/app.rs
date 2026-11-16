@@ -942,6 +942,24 @@ fn handoff_instruction(message: &ChatMessage) -> Option<(String, String)> {
     Some((name.trim().to_owned(), instruction.trim().to_owned()))
 }
 
+/// If an assistant message is an alert (`[alert] Title` optionally followed by
+/// body lines), returns `(title, body)`. These render as a highlighted card so
+/// time-sensitive agenda/schedule changes stand out from ordinary prose.
+fn alert_content(message: &ChatMessage) -> Option<(String, String)> {
+    if message.role != ChatRole::Assistant {
+        return None;
+    }
+    let rest = message.content.trim_start().strip_prefix("[alert]")?.trim();
+    let (title, body) = match rest.split_once('\n') {
+        Some((title, body)) => (title.trim(), body.trim()),
+        None => (rest, ""),
+    };
+    if title.is_empty() && body.is_empty() {
+        return None;
+    }
+    Some((title.to_owned(), body.to_owned()))
+}
+
 /// If a message is an inbound delegation in the teammate's own chat
 /// (`(from Name) instruction`), returns `(name, instruction)`. Rendered as a
 /// small "called by" chip so the teammate's chat shows who called it.
@@ -3500,7 +3518,16 @@ impl Notiz {
                     && !is_silent_reply(&m.content)
                     && notiz_services::agents::parse_tool_call(&m.content).is_none()
             })
-            .map(|m| plain_preview(&m.content))
+            .map(|m| {
+                // An `[alert]` card previews as its title line, marker stripped.
+                let content = m
+                    .content
+                    .trim_start()
+                    .strip_prefix("[alert]")
+                    .map(str::trim)
+                    .unwrap_or(&m.content);
+                plain_preview(content)
+            })
             .unwrap_or_default()
     }
 
@@ -5201,6 +5228,19 @@ impl Notiz {
                 log = log.push(self.summary_chip(index, &summary_text(message)));
                 continue;
             }
+            // An `[alert] …` reply renders as a highlighted agenda/alert card
+            // instead of an ordinary prose bubble, so schedule changes stand out.
+            if let Some((title, body)) = alert_content(message) {
+                if let Some(at) = message.at {
+                    let day = format_chat_day(at);
+                    if last_day.as_deref() != Some(day.as_str()) {
+                        log = log.push(date_separator(day.clone()));
+                        last_day = Some(day);
+                    }
+                }
+                log = log.push(self.alert_card(&title, &body, message.at));
+                continue;
+            }
             if is_internal_message(message) {
                 continue;
             }
@@ -5360,6 +5400,60 @@ impl Notiz {
             .width(Fill)
             .style(theme::pill_input_container)
             .into()
+    }
+
+    /// A highlighted, left-accented card for an agent `[alert]` (agenda or
+    /// schedule change). Shows a warning icon, the title, optional detail lines,
+    /// and an HH:MM caption — distinct from a plain prose bubble so it is easy to
+    /// spot.
+    fn alert_card(&self, title: &str, body: &str, at: Option<i64>) -> Element<'_, Message> {
+        let accent = Color::from_rgb8(0xF5, 0xA6, 0x23); // amber: attention, not error
+        let mut inner = column![
+            row![
+                lucide_icon("\u{E193}").size(15).color(accent), // triangle-alert
+                text(title.to_owned()).size(14).color(TEXT),
+            ]
+            .spacing(9)
+            .align_y(iced::Alignment::Center),
+        ]
+        .spacing(5);
+        if !body.is_empty() {
+            inner = inner.push(
+                iced_selection::text(body.to_owned())
+                    .size(13)
+                    .line_height(1.5)
+                    .style(|_: &iced::Theme| iced_selection::text::Style {
+                        color: Some(MUTED),
+                        selection: Color::from_rgba(0.96, 0.65, 0.14, 0.30),
+                    }),
+            );
+        }
+        if let Some(at) = at {
+            inner = inner.push(text(format_chat_time(at)).size(10).color(DIM));
+        }
+        // A thin accent bar on the left, then the padded content.
+        let card = row![
+            container(Space::new().width(3).height(Fill)).style(move |_| theme::panel(
+                accent,
+                Color::TRANSPARENT,
+                2.0
+            )),
+            container(inner).padding([10, 14]).width(Fill),
+        ];
+        container(
+            container(card)
+                .max_width(740.0)
+                .width(Fill)
+                .style(move |_| {
+                    theme::panel(
+                        Color::from_rgba(0.96, 0.65, 0.14, 0.08),
+                        Color::from_rgba(0.96, 0.65, 0.14, 0.35),
+                        12.0,
+                    )
+                }),
+        )
+        .width(Fill)
+        .into()
     }
 
     /// A small centered "called by <lead>" chip shown above an inbound
@@ -11098,6 +11192,26 @@ mod tests {
         let (body, chips) = split_followups("Answer.\nFollow-ups:   ");
         assert_eq!(body, "Answer.\nFollow-ups:   ");
         assert!(chips.is_empty());
+    }
+
+    #[test]
+    fn alert_marker_splits_title_and_body_only_for_assistant() {
+        // An assistant [alert] parses into (title, body) with the marker gone.
+        let msg = ChatMessage::now(ChatRole::Assistant, "[alert] Weekly moved\n09:30 -> 11:30");
+        let (title, body) = alert_content(&msg).expect("assistant alert parses");
+        assert_eq!(title, "Weekly moved");
+        assert_eq!(body, "09:30 -> 11:30");
+        // Title-only alert yields an empty body, still a card.
+        let only = ChatMessage::now(ChatRole::Assistant, "[alert] Standup cancelled");
+        assert_eq!(
+            alert_content(&only),
+            Some(("Standup cancelled".to_owned(), String::new()))
+        );
+        // A user turn that happens to start with the marker is never an alert.
+        let user = ChatMessage::now(ChatRole::User, "[alert] not a card");
+        assert!(alert_content(&user).is_none());
+        // Ordinary prose is not an alert.
+        assert!(alert_content(&ChatMessage::now(ChatRole::Assistant, "hello")).is_none());
     }
 
     #[test]

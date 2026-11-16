@@ -1278,6 +1278,14 @@ pub fn tools_prompt(
          actual question, or — if the notification was the whole point — reply with exactly \
          [NO_UPDATE] so nothing extra shows in the chat.\n",
     );
+    // Agenda/schedule alerts render as a highlighted card in the chat.
+    prompt.push_str(
+        "- When you surface a time-sensitive agenda or schedule change (a moved, added or \
+         cancelled meeting), start that reply with the marker [alert] on the first line, then a \
+         short title, then optional detail lines (e.g. old time -> new time). The app renders an \
+         [alert] reply as a highlighted card. Use it only for genuine calendar/schedule changes, \
+         not for ordinary answers.\n",
+    );
     if !tools.is_empty() {
         prompt.push_str(
             "\nArgument hints: search_notes{query}, read_note{id or title}, list_notes{}, \
