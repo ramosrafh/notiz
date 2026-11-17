@@ -1199,6 +1199,61 @@ fn first_json_object(s: &str) -> Option<&str> {
     None
 }
 
+/// The short prose an agent wrote *before* a tool call ("Let me check your
+/// inbox."), or `None` when the reply is not a tool call or has no lead-in.
+/// The chat shows this line so the user sees progress while tools run.
+pub fn tool_call_preamble(reply: &str) -> Option<&str> {
+    parse_tool_call(reply)?;
+    let before = &reply[..reply.find('{')?];
+    let before = before.trim_end();
+    // Drop an opening code fence the JSON was wrapped in.
+    let before = before
+        .strip_suffix("```json")
+        .or_else(|| before.strip_suffix("```"))
+        .unwrap_or(before)
+        .trim();
+    (!before.is_empty()).then_some(before)
+}
+
+/// The part of a still-streaming reply that is safe to show: everything
+/// before a tool-call JSON object (or its code fence) has started arriving.
+pub fn visible_stream_text(text: &str) -> &str {
+    let is_prefix_or_start = |rest: &str, word: &str| {
+        let rest = rest.trim_start();
+        rest.is_empty() || rest.starts_with(word) || word.starts_with(rest)
+    };
+    for (pos, ch) in text.char_indices() {
+        let rest = &text[pos + ch.len_utf8()..];
+        let cut = match ch {
+            '{' => is_prefix_or_start(rest, "\"tool\""),
+            '`' if text[pos..].starts_with("```") => {
+                let raw = &text[pos + 3..];
+                // Only a fence that opens a JSON block (```json / ```{), or
+                // a still-incomplete "```js…" at the very end.
+                match raw.strip_prefix("json") {
+                    Some(after) => is_prefix_or_start(after, "{"),
+                    None => {
+                        raw.trim_start().starts_with('{') || {
+                            !raw.is_empty() && "json".starts_with(raw)
+                        }
+                    }
+                }
+            }
+            _ => false,
+        };
+        if cut {
+            return &text[..pos];
+        }
+    }
+    // Hold back a trailing partial fence ("`" or "``") that may still become
+    // the ```json wrapping a tool call.
+    let held = text.len() - text.trim_end_matches('`').len();
+    if (1..3).contains(&held) {
+        return &text[..text.len() - held];
+    }
+    text
+}
+
 /// Parses a tool call from a model reply. The agent is instructed to answer
 /// with a single JSON object `{"tool":..,"account":..,"args":{..}}` (optionally
 /// fenced in ```json) when it wants to use a tool. Returns `None` for ordinary
@@ -1250,13 +1305,21 @@ pub fn tools_prompt(
     routines: &[(String, String)],
 ) -> Option<String> {
     let mut prompt = String::from(
-        "# Tools\nYou can use tools. To call one, reply with ONLY a JSON object and nothing \
-         else:\n{\"tool\":\"<name>\",\"account\":\"<email, optional>\",\"args\":{ ... }}\n\
+        "# Tools\nYou can use tools. To call one, reply with a JSON object:\n\
+         {\"tool\":\"<name>\",\"account\":\"<email, optional>\",\"args\":{ ... }}\n\
+         You may put ONE short sentence in the user's language before the JSON telling them \
+         what you are about to do (e.g. \"Vou procurar o último e-mail da Xverum.\"), and when \
+         you chain several tools you may share a brief interim finding the same way. Nothing \
+         after the JSON. Skip that sentence when running a [routine:] prompt.\n\
          After a tool runs you receive its result; then reply to the user in plain language. \
          Call a tool only when it is actually needed. When the user asks for data a tool below \
          can fetch (email, calendar, tasks, notes), CALL the tool — do not claim you lack \
          access or ask the user to paste the data. If a tool returns an error, report that \
-         specific error, not a generic \"unavailable\".\n\nAvailable tools:\n",
+         specific error, not a generic \"unavailable\".\n\
+         Be decisive: pick the most likely interpretation and act on it instead of asking a \
+         clarifying question. If a search comes back empty or off-target, retry with a broader \
+         query before giving up (up to 3 attempts), then read the best match.\n\n\
+         Available tools:\n",
     );
     for tool in tools {
         let gate = if tool.write {
@@ -1305,7 +1368,12 @@ pub fn tools_prompt(
              remember{text,tags} (save a durable fact to shared memory; runs immediately — do \
              this when you learn something lasting or the user asks you to remember it), \
              recall{query,tag} (expand a memory from the index into its full text). \
-             search_email{query,max}, read_email{id}, \
+             search_email{query,max} — query uses Gmail search syntax, results come newest \
+             first. For \"the last email from X\" use just from:X (a name or domain, e.g. \
+             from:xverum) and read the first result; do NOT put dates like 8/11 or words \
+             translated from the user's language into the query (emails are often in English); \
+             use after:YYYY/MM/DD before:YYYY/MM/DD for dates, to:me for mail addressed to the \
+             user. read_email{id},\
              send_email{to,subject,body}, list_events{max,days_back} (days_back looks that \
              many days into the past, default 7, for finished meetings), \
              read_notes{doc_id} (reads a meeting's attached notes doc; use the doc_id shown \
@@ -1588,6 +1656,31 @@ mod tests {
 
         // Missing/empty tool name is not a call.
         assert!(parse_tool_call(r#"{"tool":"","args":{}}"#).is_none());
+    }
+
+    #[test]
+    fn tool_call_lead_in_is_shown_and_json_is_hidden_while_streaming() {
+        let reply = "Vou procurar o último e-mail da Xverum.\n```json\n{\"tool\":\"search_email\",\"args\":{\"query\":\"from:xverum\"}}\n```";
+        assert!(parse_tool_call(reply).is_some());
+        assert_eq!(
+            tool_call_preamble(reply),
+            Some("Vou procurar o último e-mail da Xverum.")
+        );
+        assert_eq!(tool_call_preamble("{\"tool\":\"x\",\"args\":{}}"), None);
+        assert_eq!(tool_call_preamble("plain answer"), None);
+
+        // While streaming, the JSON (or its fence) is cut as soon as it starts.
+        assert_eq!(visible_stream_text("Vou ver. {\"to"), "Vou ver. ");
+        assert_eq!(visible_stream_text("Vou ver. {"), "Vou ver. ");
+        assert_eq!(visible_stream_text("Vou ver.\n``"), "Vou ver.\n");
+        assert_eq!(visible_stream_text("Vou ver.\n```json\n{"), "Vou ver.\n");
+        assert_eq!(visible_stream_text("Vou ver.\n```js"), "Vou ver.\n");
+        // Ordinary braces and code blocks in prose stay visible.
+        assert_eq!(visible_stream_text("Use {x} here"), "Use {x} here");
+        assert_eq!(
+            visible_stream_text("```rust\nfn a() {}\n```"),
+            "```rust\nfn a() {}\n```"
+        );
     }
 
     #[test]

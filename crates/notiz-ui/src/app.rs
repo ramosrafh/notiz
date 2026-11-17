@@ -913,7 +913,8 @@ fn is_internal_message(message: &ChatMessage) -> bool {
         }
         ChatRole::Assistant => {
             is_silent_reply(&message.content)
-                || notiz_services::agents::parse_tool_call(&message.content).is_some()
+                || (notiz_services::agents::parse_tool_call(&message.content).is_some()
+                    && notiz_services::agents::tool_call_preamble(&message.content).is_none())
         }
         ChatRole::System => true,
     }
@@ -2748,27 +2749,29 @@ impl Notiz {
                         state.text.push_str(&delta);
                         // Only show a live bubble once we're confident this is
                         // prose, not a tool call (`{…}`) or handoff (`@name …`).
-                        // Until then we keep buffering invisibly.
+                        // Until then we keep buffering invisibly. A lead-in line
+                        // before a tool call ("Let me check…") is shown; the
+                        // JSON after it never is.
+                        let visible =
+                            notiz_services::agents::visible_stream_text(&state.text).to_owned();
                         let looks_structured = {
-                            let trimmed = state.text.trim_start();
-                            trimmed.starts_with('{')
-                                || trimmed.starts_with('@')
+                            let trimmed = visible.trim();
+                            trimmed.starts_with('@')
                                 || trimmed.is_empty()
                                 || "[NO_UPDATE]".starts_with(trimmed)
                                 || trimmed.starts_with("[NO_UPDATE]")
                         };
                         if !looks_structured {
+                            let visible = visible.trim_end().to_owned();
                             match state.bubble {
                                 Some(index) => {
                                     if let Some(message) = self.chat_messages.get_mut(index) {
-                                        message.content = state.text.clone();
+                                        message.content = visible;
                                     }
                                 }
                                 None => {
-                                    self.chat_messages.push(ChatMessage::now(
-                                        ChatRole::Assistant,
-                                        state.text.clone(),
-                                    ));
+                                    self.chat_messages
+                                        .push(ChatMessage::now(ChatRole::Assistant, visible));
                                     state.bubble = Some(self.chat_messages.len() - 1);
                                 }
                             }
@@ -3990,11 +3993,14 @@ impl Notiz {
     /// the reply is ordinary prose to display.
     fn handle_tool_reply(&mut self, agent_id: Uuid, reply: &str) -> Option<Task<Message>> {
         let call = notiz_services::agents::parse_tool_call(reply)?;
-        // Record the intent so the transcript shows what the agent did.
+        // Record the intent so the transcript shows what the agent did. A
+        // lead-in sentence renders as a normal timestamped bubble.
+        let at = notiz_services::agents::tool_call_preamble(reply)
+            .map(|_| chrono::Utc::now().timestamp());
         self.chat_messages.push(ChatMessage {
             role: ChatRole::Assistant,
             content: reply.to_owned(),
-            at: None,
+            at,
             usage: None,
         });
         self.persist_history(agent_id);
@@ -5763,8 +5769,11 @@ impl Notiz {
         // definite width (Fill capped by max_width) — otherwise Fill collapses
         // to the minimum inside a shrink container and the reply looks narrow.
         // Strip a trailing `Follow-ups:` line (rendered separately as chips) so
-        // it never shows as raw text inside the reply.
-        let (body_text, _) = split_followups(&message.content);
+        // it never shows as raw text inside the reply. A tool-call turn shows
+        // only the short lead-in the agent wrote before the JSON.
+        let content = notiz_services::agents::tool_call_preamble(&message.content)
+            .unwrap_or(&message.content);
+        let (body_text, _) = split_followups(content);
         let rendered = notiz_core::renderable_markdown(body_text);
         let document = selectable_preview::Document::parse(&rendered).view("");
         let bubble = container(document.map(Message::MarkdownLinkClicked))
