@@ -6093,14 +6093,19 @@ impl Notiz {
     /// Right-hand config panel (connection + model) for the active agent,
     /// mirroring the notes inspector width.
     fn agent_config_panel<'a>(&'a self, editor: &'a AgentEditor) -> Element<'a, Message> {
+        // Keep labels and controls readable at the default drawer width.
         let field = |label: &'static str, input: Element<'a, Message>| {
-            column![text(label).size(12).color(DIM), input].spacing(5)
+            column![
+                text(label).size(14).font(UI_FONT_MEDIUM).color(MUTED),
+                input
+            ]
+            .spacing(7)
         };
         let text_field = |value: &str, placeholder: &'static str, map: fn(String) -> AgentField| {
             text_input(placeholder, value)
                 .on_input(move |value| Message::AgentEditorField(map(value)))
                 .padding(10)
-                .size(13)
+                .size(14)
                 .style(theme::input)
         };
 
@@ -6118,15 +6123,16 @@ impl Notiz {
             .provider_id
             .and_then(|id| options.iter().find(|o| o.id == id).cloned());
         let source: Element<'a, Message> = if options.is_empty() {
-            button(text("Add a source in Settings").size(13))
+            button(text("Add a source in Settings").size(14))
                 .on_press(Message::OpenSettings)
                 .padding([8, 12])
                 .style(theme::ghost_button)
                 .into()
         } else {
             pick_list(options, selected_option, Message::AgentEditorSelectProvider)
+                .width(Fill)
                 .padding(10)
-                .text_size(13)
+                .text_size(14)
                 .style(theme::pick_list)
                 .menu_style(theme::pick_list_menu)
                 .into()
@@ -6155,18 +6161,38 @@ impl Notiz {
             )
             .on_input(|value| Message::AgentEditorField(AgentField::Model(value)))
             .padding(10)
-            .size(13.0)
+            .size(14)
             .input_style(theme::input)
             .menu_style(theme::pick_list_menu)
             .into()
         };
 
-        let header = row![
-            text("Agent settings").size(14).color(TEXT).width(Fill),
+        // Identity header like GrokBot: the agent's face and name, centered,
+        // with Close pinned top-right.
+        let display_name = if editor.name.trim().is_empty() {
+            "New agent".to_owned()
+        } else {
+            editor.name.trim().to_owned()
+        };
+        let close = row![
+            Space::new().width(Fill),
             self.soft_icon_button("\u{E1B2}", "Close", Message::ToggleAgentConfig),
+        ];
+        let identity = column![
+            agent_face::face(
+                agent_face::seed_from(&editor.icon),
+                agent_color(&editor.color),
+                64.0
+            ),
+            text(display_name)
+                .size(19)
+                .font(UI_FONT_MEDIUM)
+                .color(TEXT)
+                .align_x(iced::alignment::Horizontal::Center),
         ]
-        .spacing(4)
-        .align_y(iced::Alignment::Center);
+        .spacing(10)
+        .width(Fill)
+        .align_x(iced::Alignment::Center);
 
         let mut actions = row![Space::new().width(Fill)].spacing(8);
         if let Some(id) = editor.id {
@@ -6182,7 +6208,7 @@ impl Notiz {
             );
         }
         actions = actions.push(
-            button(text(if editor.dirty { "Save" } else { "Saved" }).size(13))
+            button(text(if editor.dirty { "Save" } else { "Saved" }).size(14))
                 .on_press_maybe(editor.dirty.then_some(Message::SaveAgentEditor))
                 .padding([9, 18])
                 .style(theme::primary_button),
@@ -6209,12 +6235,13 @@ impl Notiz {
             )
             .on_action(Message::AgentRoleAction)
             .padding(10)
-            .size(13)
+            .size(14)
+            .line_height(1.35)
             .height(120.0)
             .style(theme::text_editor);
 
         let mut body = column![
-            header,
+            container(identity).padding(iced::padding::top(8).bottom(4)),
             field(
                 "Name",
                 text_field(&editor.name, "My assistant", AgentField::Name).into()
@@ -6235,7 +6262,7 @@ impl Notiz {
                             .on_toggle(Message::AgentEditorToggleMemory)
                             .size(16),
                         text("Remember conversations in the hidden vault")
-                            .size(12)
+                            .size(13)
                             .color(MUTED),
                     ]
                     .spacing(8)
@@ -6250,8 +6277,8 @@ impl Notiz {
                     checkbox(editor.can_delegate)
                         .on_toggle(Message::AgentEditorToggleDelegate)
                         .size(16),
-                    text("Let this agent delegate to teammates and fold their answers back")
-                        .size(12)
+                    text("Let this agent delegate to teammates")
+                        .size(13)
                         .color(MUTED),
                 ]
                 .spacing(8)
@@ -6259,7 +6286,7 @@ impl Notiz {
                 .into(),
             ),
         ]
-        .spacing(13);
+        .spacing(16);
 
         // Appearance: face style + accent color, editable per agent.
         let mut faces = row![].spacing(8);
@@ -6321,13 +6348,14 @@ impl Notiz {
         let team_picker = pick_list(team_options, selected_team, |option: TeamOption| {
             Message::AgentEditorTeam(option.id)
         })
+        .width(Fill)
         .padding(10)
-        .text_size(13)
+        .text_size(14)
         .style(theme::pick_list)
         .menu_style(theme::pick_list_menu);
         let team_row = row![
             container(team_picker).width(Fill),
-            button(text("Manage").size(13))
+            button(text("Manage").size(14))
                 .on_press(Message::SettingsTab(SettingsTab::Teams))
                 .padding([9, 12])
                 .style(theme::ghost_button),
@@ -6397,39 +6425,36 @@ impl Notiz {
             let routines = self.agent_config.routines_for(agent_id);
             let routines_body: Element<'a, Message> = if routines.is_empty() {
                 text("No routines yet — ask this agent to schedule one.")
-                    .size(13)
-                    .color(DIM)
+                    .size(14)
+                    .color(MUTED)
                     .into()
             } else {
-                let mut list = column![].spacing(8);
+                let mut list = column![].width(Fill);
                 for routine in routines {
                     let id = routine.id;
                     let enabled = routine.enabled;
                     let info = column![
-                        text(routine.title.clone()).size(13).color(if enabled {
-                            TEXT
-                        } else {
-                            MUTED
-                        }),
-                        text(routine_cadence_label(routine)).size(12).color(DIM),
+                        text(routine.title.clone())
+                            .size(14)
+                            .font(UI_FONT_MEDIUM)
+                            .color(if enabled { TEXT } else { MUTED }),
+                        text(routine_cadence_label(routine)).size(13).color(MUTED),
                     ]
-                    .spacing(2)
+                    .spacing(3)
                     .width(Fill);
-                    // A real on/off switch reads far better than the old glyph.
                     let switch = toggler(enabled)
                         .on_toggle(move |_| Message::ToggleRoutine(id))
                         .size(18);
-                    // Pause/Edit/Delete live in the right-click menu now.
-                    let row = container(
-                        row![info, switch]
-                            .spacing(10)
-                            .align_y(iced::Alignment::Center),
-                    )
-                    .padding([8, 10])
-                    .style(|_| theme::panel(SURFACE, BORDER, 10.0));
+                    // Keep each row's context menu inside the shared card.
+                    let row = row![info, switch]
+                        .spacing(10)
+                        .align_y(iced::Alignment::Center)
+                        .padding([10, 12]);
                     list = list.push(mouse_area(row).on_right_press(Message::OpenRoutineMenu(id)));
                 }
-                list.into()
+                container(list)
+                    .style(|_| theme::panel(theme::SURFACE_HOVER, BORDER, 12.0))
+                    .into()
             };
             field("Routines", routines_body).into()
         });
@@ -6445,16 +6470,20 @@ impl Notiz {
         body = body.push(color_field);
 
         if let Some(error) = &editor.error {
-            body = body.push(text(error.clone()).size(12).color(DANGER));
+            body = body.push(text(error.clone()).size(13).color(DANGER));
         }
 
         container(
             column![
-                scrollable(body).height(Fill).style(theme::scrollbar),
-                actions
+                close,
+                scrollable(body)
+                    .width(Fill)
+                    .height(Fill)
+                    .style(theme::scrollbar),
+                actions,
             ]
             .spacing(12)
-            .padding([14, 14]),
+            .padding(14),
         )
         .width(INSPECTOR_WIDTH)
         .height(Fill)
