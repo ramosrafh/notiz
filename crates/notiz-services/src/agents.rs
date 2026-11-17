@@ -1266,7 +1266,7 @@ pub fn parse_email_draft(reply: &str) -> Option<ToolCall> {
     // Keep indices tied to the original string; Unicode case folding can
     // change byte offsets. Only recognize fields at the start of a line.
     let mut remaining = reply;
-    let mut previous = "";
+    let mut before_subject = String::new();
     let subject = loop {
         let (line, rest) = remaining.split_once('\n')?;
         remaining = rest;
@@ -1279,12 +1279,20 @@ pub fn parse_email_draft(reply: &str) -> Option<ToolCall> {
         {
             break value.strip_prefix("**").unwrap_or(value).trim();
         }
-        if !line.is_empty() {
-            previous = line;
-        }
+        before_subject.push_str(line);
+        before_subject.push('\n');
     };
-    let recipient = recipient_from_draft_line(previous)?;
-    let body = remaining.trim();
+    let recipient = draft_recipient(&before_subject)?;
+    // Drop a leading "**Corpo:**" / "Body:" label; keep the text after it.
+    let mut body = remaining.trim();
+    if let Some((label, value)) = body.split_once(':')
+        && matches!(
+            label.trim_matches('*').to_ascii_lowercase().as_str(),
+            "corpo" | "body" | "mensagem" | "message"
+        )
+    {
+        body = value.strip_prefix("**").unwrap_or(value).trim();
+    }
     if subject.is_empty() || body.is_empty() {
         return None;
     }
@@ -1292,7 +1300,7 @@ pub fn parse_email_draft(reply: &str) -> Option<ToolCall> {
         tool: "send_email".to_owned(),
         account: None,
         args: [
-            ("to".to_owned(), recipient.to_owned()),
+            ("to".to_owned(), recipient),
             ("subject".to_owned(), subject.to_owned()),
             ("body".to_owned(), body.to_owned()),
         ]
@@ -1301,30 +1309,40 @@ pub fn parse_email_draft(reply: &str) -> Option<ToolCall> {
     })
 }
 
-fn recipient_from_draft_line(line: &str) -> Option<&str> {
-    let lower = line.to_ascii_lowercase();
-    let value = if let Some((label, value)) = line.split_once(':')
-        && matches!(
-            label.trim_matches('*').to_ascii_lowercase().as_str(),
-            "to" | "para" | "recipient" | "destinatário"
-        ) {
-        value.strip_prefix("**").unwrap_or(value).trim()
-    } else {
-        let (start, end) = [
-            ("o destinatário deve ser ", ", com esta mensagem:"),
-            ("the recipient should be ", ", with this message:"),
-        ]
-        .into_iter()
-        .find_map(|(prefix, suffix)| {
-            let start = lower.rfind(prefix)? + prefix.len();
-            lower
-                .ends_with(suffix)
-                .then_some((start, lower.len() - suffix.len()))
-        })?;
-        line.get(start..end)?.trim()
-    };
-    // Refuse ambiguous recipients rather than guessing from addresses in prose.
-    let address = value.trim_matches(['*', '<', '>', '`']);
+/// The recipient of a prose draft: an explicit `To:`/`Para:` line wins;
+/// otherwise the single distinct address mentioned before the subject. Several
+/// different addresses are ambiguous, so nothing is recovered. The user still
+/// sees (and can edit) the recipient in the approval card before sending.
+fn draft_recipient(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some((label, value)) = line.split_once(':')
+            && matches!(
+                label.trim_matches('*').to_ascii_lowercase().as_str(),
+                "to" | "para" | "recipient" | "destinatário"
+            )
+            && let Some(address) = valid_address(value)
+        {
+            return Some(address.to_owned());
+        }
+    }
+    let mut found: Option<&str> = None;
+    for token in text.split(|c: char| !(c.is_ascii_alphanumeric() || "._%+-@".contains(c))) {
+        let token = token.trim_matches('.');
+        if let Some(address) = valid_address(token) {
+            match found {
+                Some(prev) if !prev.eq_ignore_ascii_case(address) => return None,
+                _ => found = Some(address),
+            }
+        }
+    }
+    found.map(str::to_owned)
+}
+
+fn valid_address(value: &str) -> Option<&str> {
+    let address = value
+        .trim()
+        .trim_matches(['*', '<', '>', '`', '"', '\''])
+        .trim_end_matches(['.', ':']);
     let (local, domain) = address.split_once('@')?;
     (!local.is_empty()
         && local
@@ -1417,8 +1435,10 @@ pub fn tools_prompt(
     }
     if tools.iter().any(|tool| tool.name == "send_email") {
         prompt.push_str(
-            "For a request to send, reply to, or revise an email draft, emit a send_email JSON \
-             call with the complete recipient, subject, and body, not a draft in prose. The UI \
+            "send_email IS available in this conversation — never say the email action is \
+             unavailable. For a request to send, reply to, or revise an email (including a test \
+             email to the user), emit a send_email JSON call with the complete recipient, \
+             subject, and body, not a draft in prose. The UI \
              shows an editable preview; nothing is sent until the user clicks Send. Do not claim \
              that the email was sent until a tool result confirms it.\n",
         );
@@ -1807,6 +1827,27 @@ mod tests {
     #[test]
     fn parse_email_draft_ignores_normal_prose() {
         assert!(parse_email_draft("The subject is useful and the recipient agreed.").is_none());
+        // Two different addresses and no To: line is ambiguous.
+        assert!(
+            parse_email_draft("Copy a@x.com and b@y.com.\n**Assunto:** Oi\n**Corpo:** Olá")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn parse_email_draft_recovers_a_test_email_with_body_label() {
+        // The exact shape a model produced while wrongly claiming it could not send.
+        let reply = "Vou enviar um e-mail de teste para **rafael@driva.com.br**.Não consegui \
+                     enviar: a ação de e-mail não ficou disponível nesta conversa.  \n\n\
+                     **Assunto:** E-mail de teste  \n\
+                     **Corpo:** Este é um e-mail de teste enviado para mim mesmo.";
+        let call = parse_email_draft(reply).expect("draft should be recovered");
+        assert_eq!(call.arg("to"), "rafael@driva.com.br");
+        assert_eq!(call.arg("subject"), "E-mail de teste");
+        assert_eq!(
+            call.arg("body"),
+            "Este é um e-mail de teste enviado para mim mesmo."
+        );
     }
 
     #[test]
