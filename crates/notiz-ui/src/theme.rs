@@ -499,13 +499,12 @@ pub fn swatch(color: Color, selected: bool) -> container::Style {
     }
 }
 
-/// A rail card for an agent: when selected it is tinted with the agent's own
-/// accent color and gets a matching border, so the active agent pops whatever
-/// its color is (the old near-invisible peach tint didn't).
-pub fn agent_card(accent: Color, selected: bool, status: button::Status) -> button::Style {
+/// A rail card for an agent. Selection is a soft neutral raised surface (as in
+/// GrokBot) so the agent's colourful face carries the identity on its own.
+pub fn agent_card(_accent: Color, selected: bool, status: button::Status) -> button::Style {
     let hovered = matches!(status, button::Status::Hovered);
     let background = if selected {
-        Color { a: 0.20, ..accent }
+        SURFACE_ACTIVE
     } else if hovered {
         SURFACE_HOVER
     } else {
@@ -515,14 +514,17 @@ pub fn agent_card(accent: Color, selected: bool, status: button::Status) -> butt
         background: Some(Background::Color(background)),
         text_color: if selected { TEXT } else { MUTED },
         border: Border {
-            color: if selected { accent } else { Color::TRANSPARENT },
-            width: if selected { 1.0 } else { 0.0 },
-            radius: 9.0.into(),
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 12.0.into(),
         },
         shadow: Shadow::default(),
         snap: true,
     }
 }
+
+/// The lead agent's status dot.
+pub const LEAD_DOT: Color = Color::from_rgb8(0x3B, 0x8B, 0xF6);
 
 /// A small circular accent badge (e.g. the "lead agent" star), with a ring that
 /// matches the sidebar so it reads as a cut-out over the avatar.

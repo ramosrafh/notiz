@@ -8,6 +8,7 @@ pub mod agents;
 pub mod brain;
 pub mod clickup;
 pub mod dictation;
+pub mod face;
 pub mod google;
 pub mod notify;
 pub mod oauth;

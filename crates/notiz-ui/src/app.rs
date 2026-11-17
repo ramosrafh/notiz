@@ -801,7 +801,7 @@ fn fastrand_face() -> u8 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
-    (nanos % agent_face::FACE_STYLES as u32) as u8
+    (nanos % u32::from(agent_face::FACE_STYLES)) as u8
 }
 
 /// Accent colors offered for agents.
@@ -823,17 +823,6 @@ fn agent_color(hex: &str) -> Color {
         return Color::from_rgb8(r, g, b);
     }
     INDIGO
-}
-
-/// Readable ink (black or white) to lay on top of an accent fill, so icons and
-/// badges stay visible whatever color the user picked (e.g. a white accent).
-fn on_accent(accent: Color) -> Color {
-    let luma = 0.299 * accent.r + 0.587 * accent.g + 0.114 * accent.b;
-    if luma > 0.6 {
-        Color::from_rgb(0.10, 0.10, 0.14)
-    } else {
-        Color::WHITE
-    }
 }
 
 /// Flattens a chat message into a clean one-line preview for the rail cards:
@@ -4924,38 +4913,31 @@ impl Notiz {
 
         let primary_id = self.agent_config.primary().map(|a| a.id);
 
-        // Lead agent: large centered face with a star badge, like the reference.
+        // Lead agent: large centered face, like the reference. A small accent
+        // dot bottom-right marks it as the lead (unread uses the top-right).
         if let Some(agent) = self.agent_config.primary() {
             let accent = agent_color(&agent.color);
             let selected = self.chat_agent == Some(agent.id);
-            let face = agent_face::face(agent_face::seed_from(&agent.icon), accent, 68.0);
+            const HERO: f32 = 64.0;
+            let face = agent_face::face(agent_face::seed_from(&agent.icon), accent, HERO);
             let badge = container(
-                container(lucide_icon("\u{E33F}").size(11).color(on_accent(accent)))
-                    .width(24)
-                    .height(24)
-                    .center_x(24)
-                    .center_y(24)
-                    .style(move |_| theme::badge(accent)),
+                container(Space::new().width(12).height(12))
+                    .width(16)
+                    .height(16)
+                    .style(move |_| theme::badge(theme::LEAD_DOT)),
             )
-            .width(76)
-            .height(76)
+            .width(HERO)
+            .height(HERO)
+            .padding([1, 1])
             .align_x(iced::alignment::Horizontal::Right)
             .align_y(iced::alignment::Vertical::Bottom);
-            let mut avatar = stack![
-                container(face)
-                    .width(76)
-                    .height(76)
-                    .center_x(76)
-                    .center_y(76),
-                badge
-            ];
-            // Unread: an accent dot top-right (the star sits bottom-right).
+            let mut avatar = stack![container(face).width(HERO).height(HERO), badge];
             if self.agent_unread(agent.id) {
                 avatar = avatar.push(
                     container(unread_dot(14.0))
-                        .width(76)
-                        .height(76)
-                        .padding([4, 4])
+                        .width(HERO)
+                        .height(HERO)
+                        .padding([1, 1])
                         .align_x(iced::alignment::Horizontal::Right)
                         .align_y(iced::alignment::Vertical::Top),
                 );
@@ -4964,17 +4946,16 @@ impl Notiz {
                 column![
                     avatar,
                     text(agent.name.clone())
-                        .size(16)
+                        .size(14)
                         .font(UI_FONT_MEDIUM)
                         .color(TEXT),
-                    text("Lead agent").size(12).color(MUTED),
                 ]
-                .spacing(5)
+                .spacing(8)
                 .width(Fill)
                 .align_x(iced::Alignment::Center),
             )
             .on_press(Message::SelectChatAgent(agent.id))
-            .padding([16, 12])
+            .padding([14, 12])
             .width(Fill)
             .style(move |_theme, status| theme::agent_card(accent, selected, status));
             body = body.push(hero);
@@ -5063,35 +5044,37 @@ impl Notiz {
         let selected = self.chat_agent == Some(agent.id);
         let unread = self.agent_unread(agent.id);
         let accent = agent_color(&agent.color);
-        let face = agent_face::face(agent_face::seed_from(&agent.icon), accent, 34.0);
+        let face = agent_face::face(agent_face::seed_from(&agent.icon), accent, 36.0);
         // Unread: a small accent dot on the face's top-right corner.
         let avatar: Element<'_, Message> = if unread {
             stack![
-                container(face).width(34).height(34),
+                container(face).width(36).height(36),
                 container(unread_dot(11.0))
-                    .width(34)
-                    .height(34)
+                    .width(36)
+                    .height(36)
                     .align_x(iced::alignment::Horizontal::Right)
                     .align_y(iced::alignment::Vertical::Top),
             ]
             .into()
         } else {
-            container(face).width(34).height(34).into()
+            container(face).width(36).height(36).into()
         };
         let preview = self.agent_preview(agent.id);
         let mut titled = column![
             text(agent.name.clone())
-                .size(15)
+                .size(14)
                 .font(if unread { UI_FONT_BOLD } else { UI_FONT_MEDIUM })
-                .color(TEXT),
+                .color(TEXT)
+                .wrapping(iced::widget::text::Wrapping::None),
         ]
-        .spacing(2)
+        .spacing(3)
         .width(Fill)
         .clip(true);
         if !preview.is_empty() {
             titled = titled.push(
                 text(preview)
-                    .size(12)
+                    .size(13)
+                    .line_height(1.25)
                     // Unread previews read brighter so they stand out.
                     .color(if unread { TEXT } else { MUTED })
                     .wrapping(iced::widget::text::Wrapping::None),
@@ -5099,11 +5082,11 @@ impl Notiz {
         }
         let card = button(
             row![avatar, titled]
-                .spacing(10)
+                .spacing(12)
                 .align_y(iced::Alignment::Center),
         )
         .on_press(Message::SelectChatAgent(agent.id))
-        .padding([8, 10])
+        .padding([9, 10])
         .width(Fill)
         .clip(true)
         .style(move |_theme, status| theme::agent_card(accent, selected, status));
@@ -6174,16 +6157,12 @@ impl Notiz {
         let mut faces = row![].spacing(8);
         for seed in 0..agent_face::FACE_STYLES {
             let value = seed.to_string();
-            let selected = agent_face::seed_from(&editor.icon) as usize == seed;
+            let selected = agent_face::seed_from(&editor.icon) == seed;
             faces = faces.push(
                 button(
-                    container(agent_face::face(
-                        seed as u8,
-                        agent_color(&editor.color),
-                        40.0,
-                    ))
-                    .width(40)
-                    .height(40),
+                    container(agent_face::face(seed, agent_color(&editor.color), 40.0))
+                        .width(40)
+                        .height(40),
                 )
                 .on_press(Message::AgentEditorIcon(value))
                 .padding(5)
@@ -7021,16 +7000,12 @@ impl Notiz {
         let mut icons = row![].spacing(8);
         for seed in 0..agent_face::FACE_STYLES {
             let value = seed.to_string();
-            let selected = agent_face::seed_from(&draft.icon) as usize == seed;
+            let selected = agent_face::seed_from(&draft.icon) == seed;
             icons = icons.push(
                 button(
-                    container(agent_face::face(
-                        seed as u8,
-                        agent_color(&draft.color),
-                        40.0,
-                    ))
-                    .width(40)
-                    .height(40),
+                    container(agent_face::face(seed, agent_color(&draft.color), 40.0))
+                        .width(40)
+                        .height(40),
                 )
                 .on_press(Message::NewAgentIcon(value))
                 .padding(5)
