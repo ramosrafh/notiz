@@ -1255,7 +1255,8 @@ impl Notiz {
                 voice_models: combo_box::State::new(Vec::new()),
                 voice_loading_models: false,
             },
-            initialize,
+            // Open the restored conversation at the newest message, not the top.
+            Task::batch([initialize, scroll_chat_to_bottom()]),
         )
     }
 
@@ -1266,6 +1267,10 @@ impl Notiz {
                     self.apply_snapshot(snapshot);
                     self.busy = false;
                     self.status = "Vault ready".into();
+                    // The chat scrollable may not have existed when the startup
+                    // snap ran; snap again now that the first frames are laid out.
+                    self.chat_at_bottom = true;
+                    return scroll_chat_to_bottom();
                 }
                 Err(error) => {
                     self.busy = false;
@@ -5403,21 +5408,12 @@ impl Notiz {
     }
 
     /// A highlighted, left-accented card for an agent `[alert]` (agenda or
-    /// schedule change). Shows a warning icon, the title, optional detail lines,
-    /// and an HH:MM caption — distinct from a plain prose bubble so it is easy to
-    /// spot.
+    /// schedule change). The amber tint alone marks it; it shows the title,
+    /// optional detail lines, and an HH:MM caption.
     fn alert_card(&self, title: &str, body: &str, at: Option<i64>) -> Element<'_, Message> {
         let accent = Color::from_rgb8(0xF5, 0xA6, 0x23); // amber: attention, not error
-        let mut inner = column![
-            row![
-                lucide_icon("\u{E193}").size(15).color(accent), // triangle-alert
-                // The title is a single line: drop stray `**`/`#` markers.
-                text(plain_preview(title)).size(14).color(TEXT),
-            ]
-            .spacing(9)
-            .align_y(iced::Alignment::Center),
-        ]
-        .spacing(5);
+        // The title is a single line: drop stray `**`/`#` markers.
+        let mut inner = column![text(plain_preview(title)).size(14).color(TEXT)].spacing(5);
         if !body.is_empty() {
             // Render the details as Markdown (bold, lists, links, wikilinks),
             // exactly like an ordinary assistant bubble.
