@@ -5411,22 +5411,19 @@ impl Notiz {
         let mut inner = column![
             row![
                 lucide_icon("\u{E193}").size(15).color(accent), // triangle-alert
-                text(title.to_owned()).size(14).color(TEXT),
+                // The title is a single line: drop stray `**`/`#` markers.
+                text(plain_preview(title)).size(14).color(TEXT),
             ]
             .spacing(9)
             .align_y(iced::Alignment::Center),
         ]
         .spacing(5);
         if !body.is_empty() {
-            inner = inner.push(
-                iced_selection::text(body.to_owned())
-                    .size(13)
-                    .line_height(1.5)
-                    .style(|_: &iced::Theme| iced_selection::text::Style {
-                        color: Some(MUTED),
-                        selection: Color::from_rgba(0.96, 0.65, 0.14, 0.30),
-                    }),
-            );
+            // Render the details as Markdown (bold, lists, links, wikilinks),
+            // exactly like an ordinary assistant bubble.
+            let rendered = notiz_core::renderable_markdown(body);
+            let document = selectable_preview::Document::parse(&rendered).view("");
+            inner = inner.push(document.map(Message::MarkdownLinkClicked));
         }
         if let Some(at) = at {
             inner = inner.push(text(format_chat_time(at)).size(10).color(DIM));
