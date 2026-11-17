@@ -1288,8 +1288,9 @@ pub fn tools_prompt(
         "- When you surface a time-sensitive agenda or schedule change (a moved, added or \
          cancelled meeting), start that reply with the marker [alert] on the first line, then a \
          short title, then optional detail lines (e.g. old time -> new time). The app renders an \
-         [alert] reply as a highlighted card. Use it only for genuine calendar/schedule changes, \
-         not for ordinary answers.\n",
+         [alert] reply as a highlighted card. Use it only when you are reporting a calendar \
+         change you just found in a tool result; never when the user asked for something else \
+         (an email, a summary, a search) — answer that request directly instead.\n",
     );
     if !tools.is_empty() {
         prompt.push_str(

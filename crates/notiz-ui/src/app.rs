@@ -3873,8 +3873,8 @@ impl Notiz {
     }
 
     /// Starts a background compaction when the turns since the last summary have
-    /// grown past [`COMPACT_CHAR_THRESHOLD`], keeping the most recent
-    /// [`COMPACT_KEEP_RECENT`] turns verbatim. Returns `Task::none()` when no
+    /// grown past [`COMPACT_CHAR_THRESHOLD`], keeping the last
+    /// [`COMPACT_KEEP_EXCHANGES`] user exchanges verbatim. Returns `Task::none()` when no
     /// compaction is needed or one is already running. The summary is produced
     /// by the agent's own model/provider so it stays fully local when the agent
     /// is local.
@@ -3891,7 +3891,7 @@ impl Notiz {
             .unwrap_or(0);
         let active = &self.chat_messages[start..];
         let size: usize = active.iter().map(|m| m.content.len()).sum();
-        if size < COMPACT_CHAR_THRESHOLD || active.len() <= COMPACT_KEEP_RECENT + 1 {
+        if size < COMPACT_CHAR_THRESHOLD {
             return Task::none();
         }
         let Some(agent) = self.agent_config.agent(agent_id).cloned() else {
@@ -3903,7 +3903,12 @@ impl Notiz {
         // Fold the turns since the previous summary up to (but excluding) the
         // recent tail. `replaced` is the absolute index where the new summary
         // divider is inserted (kept non-destructively alongside the raw turns).
-        let keep_from = self.chat_messages.len() - COMPACT_KEEP_RECENT;
+        // The tail starts at a real user turn, never mid-turn: a fixed message
+        // count could cut between the user's question and its tool calls, and
+        // the model would then answer from the summary without the question.
+        let Some(keep_from) = compaction_split(&self.chat_messages, start) else {
+            return Task::none();
+        };
         let to_summarize = &self.chat_messages[start..keep_from];
         let prior_summary = self
             .chat_messages
@@ -10089,9 +10094,25 @@ const CHAT_PAGE_SIZE: usize = 30;
 /// ones are folded into a fresh summary. Above [`CONTEXT_CHAR_BUDGET`] so a
 /// summary is produced before the window has to trim anything mid-conversation.
 const COMPACT_CHAR_THRESHOLD: usize = 14_000;
-/// How many of the most recent turns stay verbatim when compacting, so the
+/// How many of the most recent user exchanges (a typed message plus the tool
+/// calls and replies that follow it) stay verbatim when compacting, so the
 /// immediate thread of the conversation is never summarized away.
-const COMPACT_KEEP_RECENT: usize = 4;
+const COMPACT_KEEP_EXCHANGES: usize = 2;
+
+/// Where to split `messages[start..]` for compaction: the index of the
+/// [`COMPACT_KEEP_EXCHANGES`]-th most recent real user turn (one the user
+/// typed — not a tool result or routine prompt). Everything from there on is
+/// kept verbatim. `None` when there is nothing older to fold.
+fn compaction_split(messages: &[ChatMessage], start: usize) -> Option<usize> {
+    let split = messages[start..]
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, m)| m.role == ChatRole::User && !is_internal_message(m))
+        .nth(COMPACT_KEEP_EXCHANGES - 1)
+        .map(|(offset, _)| start + offset)?;
+    (split > start).then_some(split)
+}
 
 /// Whether a message is a stored running summary.
 fn is_summary(message: &ChatMessage) -> bool {
@@ -11328,6 +11349,33 @@ mod tests {
         let (body, chips) = split_followups("Answer.\nFollow-ups:   ");
         assert_eq!(body, "Answer.\nFollow-ups:   ");
         assert!(chips.is_empty());
+    }
+
+    #[test]
+    fn compaction_never_splits_a_question_from_its_tool_calls() {
+        let m = |role, content: &str| ChatMessage::now(role, content);
+        let messages = vec![
+            m(ChatRole::User, "old question"),
+            m(ChatRole::Assistant, "old answer"),
+            m(ChatRole::User, "show me the 8/11 email"),
+            m(
+                ChatRole::Assistant,
+                r#"{"tool":"search_email","args":{"query":"x"}}"#,
+            ),
+            m(ChatRole::User, "[tool result]\n1. id=a"),
+            m(
+                ChatRole::Assistant,
+                r#"{"tool":"read_email","args":{"id":"a"}}"#,
+            ),
+            m(ChatRole::User, "[tool result]\nFrom: x"),
+            m(ChatRole::User, "and the next one?"),
+        ];
+        // Keeps the last two typed exchanges whole: the split lands on the
+        // typed question at index 2, never on a tool call or tool result.
+        assert_eq!(compaction_split(&messages, 0), Some(2));
+        // Nothing older than the kept exchanges: no compaction.
+        assert_eq!(compaction_split(&messages, 2), None);
+        assert_eq!(compaction_split(&messages[..2], 0), None);
     }
 
     #[test]
