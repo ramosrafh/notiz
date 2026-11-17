@@ -700,6 +700,9 @@ struct Notiz {
     chat_activity: Option<String>,
     /// A write tool the model wants to run, waiting for the user's approval.
     pending_tool: Option<PendingTool>,
+    /// An approved email waiting for Gmail to confirm delivery. It becomes a
+    /// collapsible "Sent email" card only after the send succeeds.
+    sending_email: Option<PendingTool>,
     /// Guards against runaway tool loops within a single user turn.
     tool_depth: u32,
     /// An in-flight delegation: the lead agent, the teammate it handed off to,
@@ -945,6 +948,7 @@ fn is_internal_message(message: &ChatMessage) -> bool {
 /// Match items the transcript actually renders, including summary/handoff chips.
 fn is_chat_item(message: &ChatMessage) -> bool {
     is_summary(message)
+        || is_sent_email(message)
         || handoff_instruction(message).is_some()
         || called_by(message).is_some()
         || !is_internal_message(message)
@@ -1305,6 +1309,7 @@ impl Notiz {
                 tool_depth: 0,
                 delegation: None,
                 expanded_handoffs: HashSet::new(),
+                sending_email: None,
                 chat_anim: 0,
                 typing: None,
                 streaming: None,
@@ -2951,6 +2956,20 @@ impl Notiz {
                 return self.fire_teammate();
             }
             Message::ToolFinished(agent_id, result) => {
+                // A successfully sent email leaves a collapsible record in the
+                // chat (like GrokBot's "Sent email" card). It is a System turn,
+                // so it is persisted but never sent back to the model.
+                if let Some(sent) = self.sending_email.take()
+                    && sent.agent_id == agent_id
+                    && result.is_ok()
+                {
+                    self.chat_messages.push(ChatMessage {
+                        role: ChatRole::System,
+                        content: sent_email_record(&sent),
+                        at: Some(chrono::Utc::now().timestamp()),
+                        usage: None,
+                    });
+                }
                 let summary = match result {
                     Ok(output) => output,
                     Err(error) => format!("Tool error: {error}"),
@@ -2997,6 +3016,8 @@ impl Notiz {
                             usage: None,
                         });
                     }
+                    self.sending_email =
+                        (pending.call.tool == "send_email").then(|| pending.clone());
                     return self.execute_tool(pending);
                 }
             }
@@ -5444,6 +5465,10 @@ impl Notiz {
                 log = log.push(self.summary_chip(index, &summary_text(message)));
                 continue;
             }
+            if let Some(fields) = sent_email_fields(message) {
+                log = log.push(self.sent_email_card(index, fields));
+                continue;
+            }
             // An `[alert] …` reply renders as a highlighted agenda/alert card
             // instead of an ordinary prose bubble, so schedule changes stand out.
             if let Some((title, body)) = alert_content(message) {
@@ -5655,6 +5680,89 @@ impl Notiz {
                         12.0,
                     )
                 }),
+        )
+        .width(Fill)
+        .into()
+    }
+
+    /// A sent email, GrokBot-style: a slim "Mail · Sent email · <to>" row that
+    /// expands in place to the full message (subject, from, to, body) and
+    /// collapses again on click. Reuses the chip expand state by log index.
+    fn sent_email_card<'a>(
+        &'a self,
+        index: usize,
+        (from, to, subject, body): (&'a str, &'a str, &'a str, &'a str),
+    ) -> Element<'a, Message> {
+        let expanded = self.expanded_handoffs.contains(&index);
+        let header = button(
+            row![
+                lucide_icon("\u{E33D}").size(15).color(MUTED), // mail
+                text("Mail").size(14).font(UI_FONT_MEDIUM).color(TEXT),
+                text(format!("Sent email · {to}"))
+                    .size(14)
+                    .color(DIM)
+                    .width(Fill)
+                    .wrapping(iced::widget::text::Wrapping::None),
+                lucide_icon(if expanded { "\u{E13A}" } else { "\u{E13C}" })
+                    .size(13)
+                    .color(DIM),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+        )
+        .on_press(Message::ToggleHandoff(index))
+        .width(Fill)
+        .padding([10, 14])
+        .style(theme::ghost_button);
+
+        let mut inner = column![header];
+        if expanded {
+            let divider = || {
+                container(Space::new().height(1.0).width(Fill)).style(|_| container::Style {
+                    background: Some(Background::Color(BORDER)),
+                    ..container::Style::default()
+                })
+            };
+            let field = |label: &'static str, value: &'a str| {
+                row![
+                    text(label).size(13).color(DIM).width(44.0),
+                    text(value).size(13).color(TEXT).width(Fill),
+                ]
+                .spacing(4)
+            };
+            let body = iced_selection::text(body.to_owned())
+                .size(14)
+                .line_height(1.55)
+                .style(|_: &iced::Theme| iced_selection::text::Style {
+                    color: Some(TEXT),
+                    selection: Color::from_rgba(1.0, 0.78, 0.60, 0.42),
+                });
+            inner = inner.push(
+                column![
+                    text(subject.to_owned())
+                        .size(16)
+                        .font(UI_FONT_MEDIUM)
+                        .color(TEXT),
+                    field("From", from),
+                    divider(),
+                    field("To", to),
+                    divider(),
+                    body,
+                ]
+                .spacing(10)
+                .padding(iced::Padding {
+                    top: 2.0,
+                    right: 18.0,
+                    bottom: 16.0,
+                    left: 18.0,
+                }),
+            );
+        }
+        container(
+            container(inner)
+                .max_width(740.0)
+                .width(Fill)
+                .style(|_| theme::panel(SURFACE, BORDER, 14.0)),
         )
         .width(Fill)
         .into()
@@ -10368,8 +10476,49 @@ fn build_context(history: &[ChatMessage], prefix: &[ChatMessage]) -> Vec<ChatMes
     if let Some(summary) = summary_msg {
         out.push(summary);
     }
-    out.extend(windowed);
+    // Sent-email cards are UI records; the tool result already told the model.
+    out.extend(windowed.into_iter().filter(|m| !is_sent_email(m)));
     out
+}
+
+/// Marker for a persisted "Sent email" card (a System turn, UI only).
+const SENT_EMAIL_MARKER: &str = "[sent email]";
+
+fn sent_email_record(sent: &PendingTool) -> String {
+    let call = &sent.call;
+    format!(
+        "{SENT_EMAIL_MARKER}\nfrom: {}\nto: {}\nsubject: {}\n\n{}",
+        sent.account_label,
+        call.arg("to"),
+        call.arg("subject"),
+        call.arg("body")
+    )
+}
+
+fn is_sent_email(message: &ChatMessage) -> bool {
+    message.role == ChatRole::System && message.content.trim_start().starts_with(SENT_EMAIL_MARKER)
+}
+
+/// Fields of a sent-email record: (from, to, subject, body).
+fn sent_email_fields(message: &ChatMessage) -> Option<(&str, &str, &str, &str)> {
+    if !is_sent_email(message) {
+        return None;
+    }
+    let rest = message.content.trim_start()[SENT_EMAIL_MARKER.len()..].trim_start_matches('\n');
+    let (header, body) = rest.split_once("\n\n").unwrap_or((rest, ""));
+    let mut from = "";
+    let mut to = "";
+    let mut subject = "";
+    for line in header.lines() {
+        if let Some(v) = line.strip_prefix("from: ") {
+            from = v;
+        } else if let Some(v) = line.strip_prefix("to: ") {
+            to = v;
+        } else if let Some(v) = line.strip_prefix("subject: ") {
+            subject = v;
+        }
+    }
+    Some((from, to, subject, body))
 }
 
 /// Flattens turns into a plain transcript for the summarizer, dropping stored
@@ -10377,7 +10526,7 @@ fn build_context(history: &[ChatMessage], prefix: &[ChatMessage]) -> Vec<ChatMes
 fn render_transcript(messages: &[ChatMessage]) -> String {
     let mut out = String::new();
     for message in messages {
-        if is_summary(message) || message.content.trim().is_empty() {
+        if is_summary(message) || is_sent_email(message) || message.content.trim().is_empty() {
             continue;
         }
         let who = match message.role {
@@ -11696,6 +11845,55 @@ mod tests {
         assert!(built[0].content.starts_with("Conversation summary so far:"));
         assert!(!built.iter().any(|m| m.content == "first question"));
         assert!(built.iter().any(|m| m.content == "second answer"));
+    }
+
+    #[test]
+    fn a_sent_email_leaves_a_collapsible_card_outside_model_context() {
+        let mut workspace = TestWorkspace::new();
+        let app = &mut workspace.app;
+        let agent = Uuid::new_v4();
+        let sent = PendingTool {
+            agent_id: agent,
+            plugin_id: "gmail".to_owned(),
+            account_id: Uuid::nil(),
+            account_label: "me@example.com".to_owned(),
+            call: notiz_services::agents::ToolCall {
+                tool: "send_email".to_owned(),
+                account: None,
+                args: [
+                    ("to".to_owned(), "bruno@x.com".to_owned()),
+                    ("subject".to_owned(), "Re: Delivery".to_owned()),
+                    ("body".to_owned(), "Hi Bruno,\n\nThanks!".to_owned()),
+                ]
+                .into_iter()
+                .collect(),
+            },
+            edited: false,
+        };
+        // A failed send leaves no card.
+        app.sending_email = Some(sent.clone());
+        let _ = app.update(Message::ToolFinished(agent, Err("boom".to_owned())));
+        assert!(!app.chat_messages.iter().any(is_sent_email));
+        // A confirmed send does.
+        app.sending_email = Some(sent);
+        let _ = app.update(Message::ToolFinished(agent, Ok("Email sent.".to_owned())));
+        let card = app.chat_messages.iter().find(|m| is_sent_email(m)).unwrap();
+        assert_eq!(
+            sent_email_fields(card),
+            Some((
+                "me@example.com",
+                "bruno@x.com",
+                "Re: Delivery",
+                "Hi Bruno,\n\nThanks!"
+            ))
+        );
+        assert!(is_chat_item(card));
+        assert!(
+            !build_context(&app.chat_messages, &[])
+                .iter()
+                .any(is_sent_email)
+        );
+        assert!(app.sending_email.is_none());
     }
 
     #[test]
