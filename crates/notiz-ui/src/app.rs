@@ -828,6 +828,17 @@ fn agent_color(hex: &str) -> Color {
 /// Flattens a chat message into a clean one-line preview for the rail cards:
 /// drops markdown emphasis/heading/list markers and collapses whitespace so the
 /// card shows readable prose instead of raw `**bold**`, `#`, backticks, etc.
+/// A note's body preview for the sidebar: Markdown markers stripped and a
+/// leading copy of the title dropped, so the line adds information.
+fn note_preview(title: &str, excerpt: &str) -> String {
+    let plain = plain_preview(excerpt);
+    plain
+        .strip_prefix(title.trim())
+        .map(str::trim_start)
+        .unwrap_or(&plain)
+        .to_owned()
+}
+
 fn plain_preview(content: &str) -> String {
     let mut out = String::with_capacity(content.len());
     for raw in content.lines() {
@@ -4743,9 +4754,9 @@ impl Notiz {
                 row![
                     lucide_icon("\u{E0D7}").size(16).color(MUTED),
                     column![
-                        text(shorten(vault_name, 28)).size(12).color(TEXT),
+                        text(shorten(vault_name, 28)).size(13).color(TEXT),
                         text(format!("{} notes · local", self.notes.len()))
-                            .size(10)
+                            .size(11)
                             .color(DIM),
                     ]
                     .spacing(3)
@@ -4759,7 +4770,7 @@ impl Notiz {
             .padding([12, 10])
             .width(Fill)
             .style(theme::ghost_button),
-            text(&self.vault_path).size(11),
+            text(&self.vault_path).size(12),
             tooltip::Position::Top,
         );
 
@@ -4902,7 +4913,7 @@ impl Notiz {
             body = body.push(
                 container(
                     text("Create an agent to connect OpenRouter, Grok or a custom endpoint.")
-                        .size(11)
+                        .size(12)
                         .color(DIM),
                 )
                 .padding(12)
@@ -4980,8 +4991,8 @@ impl Notiz {
                 row![
                     lucide_icon(chevron).size(12).color(DIM),
                     lucide_icon("\u{E1BE}").size(14).color(MUTED),
-                    text(team.name.clone()).size(12).color(TEXT).width(Fill),
-                    text(format!("{}", members.len())).size(11).color(DIM),
+                    text(team.name.clone()).size(13).color(TEXT).width(Fill),
+                    text(format!("{}", members.len())).size(12).color(DIM),
                 ]
                 .spacing(8)
                 .align_y(iced::Alignment::Center),
@@ -5014,7 +5025,7 @@ impl Notiz {
         let footer = button(
             row![
                 lucide_icon("\u{E09D}").size(15).color(MUTED),
-                text("Settings").size(12).color(TEXT).width(Fill),
+                text("Settings").size(13).color(TEXT).width(Fill),
             ]
             .spacing(10)
             .align_y(iced::Alignment::Center),
@@ -5130,7 +5141,7 @@ impl Notiz {
         // Left cluster: a hash glyph + the running total, the headline number.
         let mut badge_row = row![
             lucide_icon("\u{E097}").size(12).color(INDIGO),
-            text(compact_count(total)).size(12).color(TEXT),
+            text(compact_count(total)).size(13).color(TEXT),
         ]
         .spacing(5)
         .align_y(iced::Alignment::Center);
@@ -5140,9 +5151,9 @@ impl Notiz {
         badge_row = badge_row.push(
             row![
                 lucide_icon("\u{E04A}").size(11).color(DIM), // arrow-up (in)
-                text(compact_count(prompt)).size(11).color(MUTED),
+                text(compact_count(prompt)).size(12).color(MUTED),
                 lucide_icon("\u{E042}").size(11).color(DIM), // arrow-down (out)
-                text(compact_count(completion)).size(11).color(MUTED),
+                text(compact_count(completion)).size(12).color(MUTED),
             ]
             .spacing(3)
             .align_y(iced::Alignment::Center),
@@ -5161,12 +5172,12 @@ impl Notiz {
             };
             badge_row = badge_row.push(usage_divider());
             badge_row = badge_row.push(context_meter(frac, color));
-            badge_row = badge_row.push(text(format!("{pct}%")).size(11).color(color));
+            badge_row = badge_row.push(text(format!("{pct}%")).size(12).color(color));
         }
         // Local backends also report decoding speed; show it when present.
         if let Some(speed) = tps {
             badge_row = badge_row.push(usage_divider());
-            badge_row = badge_row.push(text(format!("{speed:.0} tok/s")).size(11).color(SUCCESS));
+            badge_row = badge_row.push(text(format!("{speed:.0} tok/s")).size(12).color(SUCCESS));
         }
         let badge = container(badge_row)
             .padding([5, 10])
@@ -5189,7 +5200,7 @@ impl Notiz {
         }
         tooltip(
             badge,
-            container(text(detail).size(11).color(TEXT))
+            container(text(detail).size(12).color(TEXT))
                 .padding([6, 10])
                 .style(|_| theme::panel(SURFACE, BORDER, 8.0)),
             tooltip::Position::Bottom,
@@ -5299,7 +5310,7 @@ impl Notiz {
                         row![
                             lucide_icon("\u{E040}").size(12).color(MUTED), // arrow-up
                             text(format!("Load earlier messages ({earlier})"))
-                                .size(12)
+                                .size(13)
                                 .color(MUTED),
                         ]
                         .spacing(7)
@@ -5530,7 +5541,7 @@ impl Notiz {
             inner = inner.push(document.map(Message::MarkdownLinkClicked));
         }
         if let Some(at) = at {
-            inner = inner.push(text(format_chat_time(at)).size(10).color(DIM));
+            inner = inner.push(text(format_chat_time(at)).size(11).color(DIM));
         }
         // A thin accent bar on the left, then the padded content.
         let card = row![
@@ -5575,7 +5586,7 @@ impl Notiz {
                 18.0,
             ));
         }
-        chip = chip.push(text(format!("called by {caller}")).size(11).color(MUTED));
+        chip = chip.push(text(format!("called by {caller}")).size(12).color(MUTED));
         container(
             container(chip)
                 .padding([4, 10])
@@ -5597,7 +5608,7 @@ impl Notiz {
         let mut header = row![
             lucide_icon("\u{E134}").size(13).color(INDIGO), // phone-call = agent calls agent
             text(format!("Calling {teammate_name}"))
-                .size(12)
+                .size(13)
                 .color(TEXT),
         ]
         .spacing(7)
@@ -5605,7 +5616,7 @@ impl Notiz {
         if !expanded {
             header = header.push(
                 text(format!("· {}", truncate_inline(&instruction, 48)))
-                    .size(12)
+                    .size(13)
                     .color(MUTED),
             );
         }
@@ -5645,10 +5656,10 @@ impl Notiz {
             inner = inner.push(
                 container(
                     column![
-                        text("Request").size(10).color(DIM),
+                        text("Request").size(11).color(DIM),
                         text(instruction).size(13).color(TEXT),
                         Space::new().height(4),
-                        text("Reply").size(10).color(DIM),
+                        text("Reply").size(11).color(DIM),
                         text(reply).size(13).color(MUTED),
                     ]
                     .spacing(3),
@@ -5677,7 +5688,7 @@ impl Notiz {
         let caret = if expanded { "\u{E13A}" } else { "\u{E13C}" }; // chevron down/right
         let header = row![
             lucide_icon("\u{E529}").size(12).color(DIM), // layers = folded turns
-            text("Conversation compacted").size(11).color(MUTED),
+            text("Conversation compacted").size(12).color(MUTED),
             lucide_icon(caret).size(12).color(DIM),
         ]
         .spacing(7)
@@ -5694,7 +5705,7 @@ impl Notiz {
 
         if expanded {
             inner = inner.push(
-                container(text(summary.to_owned()).size(12).color(MUTED))
+                container(text(summary.to_owned()).size(13).color(MUTED))
                     .padding([8, 12])
                     .max_width(560.0)
                     .style(|_| theme::panel(SURFACE, BORDER, 10.0)),
@@ -5709,7 +5720,7 @@ impl Notiz {
         // A small HH:MM caption under each bubble, aligned to the bubble side.
         let time_caption = message
             .at
-            .map(|at| text(format_chat_time(at)).size(10).color(DIM));
+            .map(|at| text(format_chat_time(at)).size(11).color(DIM));
         if user {
             // The user's own text: dark ink on the light peach bubble. Plain
             // selectable text is enough (people rarely write markdown here).
@@ -5766,7 +5777,7 @@ impl Notiz {
         let bubble: Element<'_, Message> = match message.usage {
             Some(usage) => tooltip(
                 bubble,
-                container(text(format_usage(&usage)).size(11).color(TEXT))
+                container(text(format_usage(&usage)).size(12).color(TEXT))
                     .padding([5, 9])
                     .style(|_| theme::panel(SURFACE, BORDER, 8.0)),
                 tooltip::Position::Top,
@@ -5805,7 +5816,7 @@ impl Notiz {
             let t = (wave + 1.0) / 2.0;
             let alpha = (0.3 + 0.55 * t) * fade;
             let color = Color { a: alpha, ..MUTED };
-            dots = dots.push(text("●").size(9).color(color));
+            dots = dots.push(text("●").size(11).color(color));
         }
         let mut inner = row![].spacing(10).align_y(iced::Alignment::Center);
         if let Some(agent) = agent {
@@ -5850,15 +5861,15 @@ impl Notiz {
                 .spacing(8)
                 .align_y(iced::Alignment::Center),
                 text(format!("via {}", pending.account_label))
-                    .size(11)
+                    .size(12)
                     .color(DIM),
             ]
             .spacing(6);
             for (key, value) in &pending.call.args {
                 details = details.push(
                     row![
-                        text(format!("{key}:")).size(12).color(MUTED).width(80.0),
-                        text(value.clone()).size(12).color(TEXT).width(Fill),
+                        text(format!("{key}:")).size(13).color(MUTED).width(80.0),
+                        text(value.clone()).size(13).color(TEXT).width(Fill),
                     ]
                     .spacing(8),
                 );
@@ -5902,13 +5913,13 @@ impl Notiz {
         let header = row![
             lucide_icon("\u{E33D}").size(15).color(MUTED),
             text("Mail").size(13).color(TEXT),
-            text("· Draft reply").size(12).color(DIM),
+            text("· Draft reply").size(13).color(DIM),
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center);
         let field = |label: &'static str, value: String| {
             row![
-                text(label).size(12).color(DIM).width(44.0),
+                text(label).size(13).color(DIM).width(44.0),
                 text(value).size(13).color(TEXT).width(Fill),
             ]
             .spacing(10)
@@ -5975,7 +5986,7 @@ impl Notiz {
         column![
             header,
             text(title).size(16).color(TEXT),
-            text(cadence).size(12).color(DIM),
+            text(cadence).size(13).color(DIM),
             body,
         ]
         .spacing(8)
@@ -5986,7 +5997,7 @@ impl Notiz {
     /// mirroring the notes inspector width.
     fn agent_config_panel<'a>(&'a self, editor: &'a AgentEditor) -> Element<'a, Message> {
         let field = |label: &'static str, input: Element<'a, Message>| {
-            column![text(label).size(11).color(DIM), input].spacing(5)
+            column![text(label).size(12).color(DIM), input].spacing(5)
         };
         let text_field = |value: &str, placeholder: &'static str, map: fn(String) -> AgentField| {
             text_input(placeholder, value)
@@ -6010,7 +6021,7 @@ impl Notiz {
             .provider_id
             .and_then(|id| options.iter().find(|o| o.id == id).cloned());
         let source: Element<'a, Message> = if options.is_empty() {
-            button(text("Add a source in Settings").size(12))
+            button(text("Add a source in Settings").size(13))
                 .on_press(Message::OpenSettings)
                 .padding([8, 12])
                 .style(theme::ghost_button)
@@ -6127,7 +6138,7 @@ impl Notiz {
                             .on_toggle(Message::AgentEditorToggleMemory)
                             .size(16),
                         text("Remember conversations in the hidden vault")
-                            .size(11)
+                            .size(12)
                             .color(MUTED),
                     ]
                     .spacing(8)
@@ -6143,7 +6154,7 @@ impl Notiz {
                         .on_toggle(Message::AgentEditorToggleDelegate)
                         .size(16),
                     text("Let this agent delegate to teammates and fold their answers back")
-                        .size(11)
+                        .size(12)
                         .color(MUTED),
                 ]
                 .spacing(8)
@@ -6219,7 +6230,7 @@ impl Notiz {
         .menu_style(theme::pick_list_menu);
         let team_row = row![
             container(team_picker).width(Fill),
-            button(text("Manage").size(12))
+            button(text("Manage").size(13))
                 .on_press(Message::SettingsTab(SettingsTab::Teams))
                 .padding([9, 12])
                 .style(theme::ghost_button),
@@ -6234,7 +6245,7 @@ impl Notiz {
         let plugins_body: Element<'a, Message> = if ready.is_empty() {
             button(
                 text("No plugins connected — open Plugins settings")
-                    .size(12)
+                    .size(13)
                     .color(MUTED),
             )
             .on_press(Message::SettingsTab(SettingsTab::Plugins))
@@ -6259,7 +6270,7 @@ impl Notiz {
                     let tile = column![
                         plugin_glyph(&id, 24.0, accent),
                         text(spec.name.clone())
-                            .size(12)
+                            .size(13)
                             .wrapping(iced::widget::text::Wrapping::None)
                             .color(if granted { TEXT } else { MUTED }),
                     ]
@@ -6289,7 +6300,7 @@ impl Notiz {
             let routines = self.agent_config.routines_for(agent_id);
             let routines_body: Element<'a, Message> = if routines.is_empty() {
                 text("No routines yet — ask this agent to schedule one.")
-                    .size(12)
+                    .size(13)
                     .color(DIM)
                     .into()
             } else {
@@ -6303,7 +6314,7 @@ impl Notiz {
                         } else {
                             MUTED
                         }),
-                        text(routine_cadence_label(routine)).size(11).color(DIM),
+                        text(routine_cadence_label(routine)).size(12).color(DIM),
                     ]
                     .spacing(2)
                     .width(Fill);
@@ -6337,7 +6348,7 @@ impl Notiz {
         body = body.push(color_field);
 
         if let Some(error) = &editor.error {
-            body = body.push(text(error.clone()).size(11).color(DANGER));
+            body = body.push(text(error.clone()).size(12).color(DANGER));
         }
 
         container(
@@ -6362,7 +6373,7 @@ impl Notiz {
              teammates. Reorder with the arrows; assign an agent to a team from \
              that agent's settings.",
         )
-        .size(12)
+        .size(13)
         .color(MUTED);
 
         let creator = row![
@@ -6394,7 +6405,7 @@ impl Notiz {
 
         let mut list = column![].spacing(10);
         if self.agent_config.teams.is_empty() {
-            list = list.push(text("No teams yet.").size(12).color(DIM));
+            list = list.push(text("No teams yet.").size(13).color(DIM));
         }
         let team_count = self.agent_config.teams.len();
         for (index, team) in self.agent_config.teams.iter().enumerate() {
@@ -6412,7 +6423,7 @@ impl Notiz {
             let team_id = team.id;
             let lead_picker: Element<'_, Message> = if lead_options.is_empty() {
                 text("Add members from an agent's settings")
-                    .size(11)
+                    .size(12)
                     .color(DIM)
                     .into()
             } else {
@@ -6465,11 +6476,11 @@ impl Notiz {
                         ]
                         .spacing(6)
                         .align_y(iced::Alignment::Center),
-                        row![text("Lead").size(11).color(DIM).width(60), lead_picker]
+                        row![text("Lead").size(12).color(DIM).width(60), lead_picker]
                             .spacing(8)
                             .align_y(iced::Alignment::Center),
                         text(format!("Members: {member_names}"))
-                            .size(11)
+                            .size(12)
                             .color(MUTED),
                     ]
                     .spacing(8),
@@ -6502,9 +6513,9 @@ impl Notiz {
             input: Element<'a, Message>,
         ) -> Element<'a, Message> {
             column![
-                text(label).size(11).color(DIM),
+                text(label).size(12).color(DIM),
                 input,
-                text(hint).size(10).color(DIM),
+                text(hint).size(11).color(DIM),
             ]
             .spacing(4)
             .into()
@@ -6545,7 +6556,7 @@ impl Notiz {
                 .on_toggle(Message::DictationLoadToggle)
                 .size(16),
             text("Load the model before transcribing (Lemonade)")
-                .size(12)
+                .size(13)
                 .color(MUTED),
         ]
         .spacing(8)
@@ -6575,7 +6586,11 @@ impl Notiz {
     fn settings_sheet<'a>(&'a self) -> Element<'a, Message> {
         let header = row![
             lucide_icon("\u{E09D}").size(16).color(TEXT),
-            text("Settings").size(15).color(TEXT).width(Fill),
+            text("Settings")
+                .size(15)
+                .font(UI_FONT_MEDIUM)
+                .color(TEXT)
+                .width(Fill),
             self.soft_icon_button("\u{E1B2}", "Close", Message::CloseSettings),
         ]
         .spacing(8)
@@ -6583,7 +6598,7 @@ impl Notiz {
 
         let tab = |label: &'static str, which: SettingsTab| {
             let active = self.settings_tab == which;
-            button(text(label).size(12))
+            button(text(label).size(13))
                 .on_press(Message::SettingsTab(which))
                 .padding([7, 14])
                 .style(move |_theme, _status| theme::segment_button(active))
@@ -6633,12 +6648,12 @@ impl Notiz {
              (OpenRouter, Grok, the Driva gateway, a local server). Agents pick \
              a source and a model.",
         )
-        .size(12)
+        .size(13)
         .color(MUTED);
 
         let mut list = column![].spacing(8);
         if self.agent_config.providers.is_empty() {
-            list = list.push(text("No sources yet.").size(12).color(DIM));
+            list = list.push(text("No sources yet.").size(13).color(DIM));
         }
         for provider in &self.agent_config.providers {
             let key_label = match &provider.credential {
@@ -6669,9 +6684,12 @@ impl Notiz {
                 container(
                     row![
                         column![
-                            text(provider.name.clone()).size(13).color(TEXT),
-                            text(provider.base_url.clone()).size(11).color(DIM),
-                            text(key_label).size(10).color(DIM),
+                            text(provider.name.clone())
+                                .size(14)
+                                .font(UI_FONT_MEDIUM)
+                                .color(TEXT),
+                            text(provider.base_url.clone()).size(12).color(DIM),
+                            text(key_label).size(11).color(DIM),
                         ]
                         .spacing(2)
                         .width(Fill),
@@ -6690,7 +6708,7 @@ impl Notiz {
 
         if let Some(editor) = &self.source_editor {
             let field = |label: &'static str, input: Element<'a, Message>| {
-                column![text(label).size(11).color(DIM), input].spacing(5)
+                column![text(label).size(12).color(DIM), input].spacing(5)
             };
             let text_field =
                 |value: &str, placeholder: &'static str, map: fn(String) -> SourceField| {
@@ -6715,7 +6733,7 @@ impl Notiz {
                 checkbox(editor.use_env)
                     .on_toggle(Message::SourceToggleEnv)
                     .size(16),
-                text("Key from environment variable").size(12).color(MUTED),
+                text("Key from environment variable").size(13).color(MUTED),
             ]
             .spacing(8)
             .align_y(iced::Alignment::Center);
@@ -6744,11 +6762,11 @@ impl Notiz {
                 field("API key", credential),
                 row![
                     Space::new().width(Fill),
-                    button(text("Cancel").size(12))
+                    button(text("Cancel").size(13))
                         .on_press(Message::CancelSource)
                         .padding([8, 14])
                         .style(theme::ghost_button),
-                    button(text("Save source").size(12))
+                    button(text("Save source").size(13))
                         .on_press(Message::SaveSource)
                         .padding([8, 16])
                         .style(theme::primary_button),
@@ -6767,7 +6785,7 @@ impl Notiz {
                 button(
                     row![
                         lucide_icon("\u{E081}").size(13),
-                        text("Add source").size(12)
+                        text("Add source").size(13)
                     ]
                     .spacing(6)
                     .align_y(iced::Alignment::Center),
@@ -6795,7 +6813,7 @@ impl Notiz {
              Enable one, paste its OAuth client from Google Cloud, then connect. \
              Grant it to specific agents in each agent's settings.",
         )
-        .size(12)
+        .size(13)
         .color(MUTED);
 
         let mut list = column![].spacing(10);
@@ -6812,7 +6830,7 @@ impl Notiz {
                 plugin_glyph(&spec.id, 18.0, INDIGO),
                 column![
                     text(spec.name.clone()).size(13).color(TEXT),
-                    text(spec.description.clone()).size(11).color(DIM),
+                    text(spec.description.clone()).size(12).color(DIM),
                 ]
                 .spacing(2)
                 .width(Fill),
@@ -6855,8 +6873,8 @@ impl Notiz {
                     accounts = accounts.push(
                         row![
                             lucide_icon("\u{E124}").size(12).color(SUCCESS),
-                            text(account.label.clone()).size(12).color(TEXT).width(Fill),
-                            button(text("Disconnect").size(11))
+                            text(account.label.clone()).size(13).color(TEXT).width(Fill),
+                            button(text("Disconnect").size(12))
                                 .on_press(Message::DisconnectPlugin(pid, aid))
                                 .padding([5, 10])
                                 .style(theme::ghost_button),
@@ -6877,7 +6895,7 @@ impl Notiz {
                 let mut connect_button = button(
                     row![
                         lucide_icon("\u{E081}").size(12),
-                        text(connect_label).size(12)
+                        text(connect_label).size(13)
                     ]
                     .spacing(6)
                     .align_y(iced::Alignment::Center),
@@ -6889,7 +6907,7 @@ impl Notiz {
                 }
                 let connect = row![
                     text(format!("Scopes: {}", spec.scopes().join(", ")))
-                        .size(10)
+                        .size(11)
                         .color(DIM)
                         .width(Fill),
                     connect_button,
@@ -6924,8 +6942,8 @@ impl Notiz {
                     accounts = accounts.push(
                         row![
                             lucide_icon("\u{E124}").size(12).color(SUCCESS),
-                            text(account.label.clone()).size(12).color(TEXT).width(Fill),
-                            button(text("Disconnect").size(11))
+                            text(account.label.clone()).size(13).color(TEXT).width(Fill),
+                            button(text("Disconnect").size(12))
                                 .on_press(Message::DisconnectPlugin(pid, aid))
                                 .padding([5, 10])
                                 .style(theme::ghost_button),
@@ -6946,7 +6964,7 @@ impl Notiz {
                 let mut connect_button = button(
                     row![
                         lucide_icon("\u{E081}").size(12),
-                        text(connect_label).size(12)
+                        text(connect_label).size(13)
                     ]
                     .spacing(6)
                     .align_y(iced::Alignment::Center),
@@ -6958,7 +6976,7 @@ impl Notiz {
                 }
                 let connect = row![
                     text("Create a personal token in ClickUp → Settings → Apps.")
-                        .size(10)
+                        .size(11)
                         .color(DIM)
                         .width(Fill),
                     connect_button,
@@ -7067,9 +7085,9 @@ impl Notiz {
             ]
             .spacing(14)
             .align_y(iced::Alignment::Center),
-            column![text("Icon").size(11).color(DIM), icons].spacing(6),
-            column![text("Color").size(11).color(DIM), colors].spacing(6),
-            column![text("Team").size(11).color(DIM), team_picker].spacing(6),
+            column![text("Icon").size(12).color(DIM), icons].spacing(6),
+            column![text("Color").size(12).color(DIM), colors].spacing(6),
+            column![text("Team").size(12).color(DIM), team_picker].spacing(6),
             row![
                 Space::new().width(Fill),
                 button(text("Cancel").size(13))
@@ -7105,7 +7123,7 @@ impl Notiz {
                 .height(40)
                 .padding(0)
                 .style(theme::soft_icon_button),
-            text(label).size(11),
+            text(label).size(12),
             tooltip::Position::Right,
         )
         .into()
@@ -7116,7 +7134,7 @@ impl Notiz {
         let notes = {
             let active = self.app_view == AppView::Notes;
             button(
-                row![lucide_icon("\u{E0CC}").size(13), text("Notes").size(12)]
+                row![lucide_icon("\u{E0CC}").size(13), text("Notes").size(13)]
                     .spacing(6)
                     .align_y(iced::Alignment::Center),
             )
@@ -7145,7 +7163,7 @@ impl Notiz {
                 .agents
                 .iter()
                 .any(|agent| self.agent_unread(agent.id));
-        let mut agents_label = row![agents_icon, text("Agents").size(12)]
+        let mut agents_label = row![agents_icon, text("Agents").size(13)]
             .spacing(6)
             .align_y(iced::Alignment::Center);
         if any_unread {
@@ -7174,7 +7192,7 @@ impl Notiz {
                 .height(30)
                 .padding(0)
                 .style(theme::ghost_button),
-            text(label).size(11),
+            text(label).size(12),
             tooltip::Position::Bottom,
         )
         .into()
@@ -7195,7 +7213,7 @@ impl Notiz {
                 .height(32)
                 .padding(0)
                 .style(theme::soft_icon_button),
-            text(label).size(11),
+            text(label).size(12),
             tooltip::Position::Bottom,
         )
         .into()
@@ -7217,7 +7235,7 @@ impl Notiz {
                 .height(32)
                 .padding(0)
                 .style(theme::ghost_icon_button),
-            text(label).size(11),
+            text(label).size(12),
             tooltip::Position::Bottom,
         )
         .into()
@@ -7294,7 +7312,7 @@ impl Notiz {
                 container(
                     row![
                         lucide_icon(self.tree_sort.icon()).size(13),
-                        text(self.tree_sort.label()).size(11),
+                        text(self.tree_sort.label()).size(12),
                     ]
                     .spacing(5)
                     .align_y(iced::Alignment::Center)
@@ -7305,7 +7323,7 @@ impl Notiz {
             .height(30)
             .padding([0, 9])
             .style(theme::ghost_button),
-            text("Toggle sort order").size(11),
+            text("Toggle sort order").size(12),
             tooltip::Position::Bottom,
         ),]
         .spacing(6)
@@ -7317,7 +7335,7 @@ impl Notiz {
                     container(
                         row![
                             lucide_icon("\u{E18E}").size(14),
-                            text(count.to_string()).size(11),
+                            text(count.to_string()).size(12),
                         ]
                         .spacing(5)
                         .align_y(iced::Alignment::Center),
@@ -7328,12 +7346,12 @@ impl Notiz {
                 .height(30)
                 .padding([0, 9])
                 .style(theme::danger_button),
-                text("Delete selection").size(11),
+                text("Delete selection").size(12),
                 tooltip::Position::Bottom,
             ));
         }
         let tree_header = row![
-            text("FILES").size(11).color(DIM),
+            text("FILES").size(12).font(UI_FONT_MEDIUM).color(DIM),
             Space::new().width(Fill),
             actions,
         ]
@@ -7499,7 +7517,7 @@ impl Notiz {
         let drag_hint: Element<'_, Message> = if self.tree_drag.is_some() {
             container(
                 text("Drop on a sibling to reorder · push right to nest · drop in free space for Root")
-                    .size(10)
+                    .size(11)
                     .color(DIM),
             )
             .padding([7, 8])
@@ -7568,17 +7586,18 @@ impl Notiz {
         let mut summary = column![
             text(&note.title)
                 .size(14)
+                .font(UI_FONT_MEDIUM)
                 .color(TEXT)
                 .width(Fill)
                 .wrapping(iced::widget::text::Wrapping::None),
         ]
         .spacing(2)
         .width(Fill);
-        let preview = note.excerpt.trim();
+        let preview = note_preview(&note.title, &note.excerpt);
         if !preview.is_empty() {
             summary = summary.push(
-                text(shorten(preview, 48))
-                    .size(12)
+                text(shorten(&preview, 48))
+                    .size(13)
                     .color(DIM)
                     .width(Fill)
                     .wrapping(iced::widget::text::Wrapping::None),
@@ -7642,14 +7661,14 @@ impl Notiz {
 
         let mut backlinks = column![].spacing(6).width(Fill);
         if self.backlinks.is_empty() {
-            backlinks = backlinks.push(text("No backlinks.").size(12).color(DIM));
+            backlinks = backlinks.push(text("No backlinks.").size(13).color(DIM));
         } else {
             for backlink in &self.backlinks {
                 backlinks = backlinks.push(
                     button(
                         column![
                             text(&backlink.source_title).size(13).color(TEXT),
-                            text(&backlink.source_path).size(11).color(DIM),
+                            text(&backlink.source_path).size(12).color(DIM),
                         ]
                         .spacing(3),
                     )
@@ -7670,7 +7689,7 @@ impl Notiz {
             .collect::<Vec<_>>();
         let mut outgoing = column![].spacing(6).width(Fill);
         if outgoing_edges.is_empty() {
-            outgoing = outgoing.push(text("No outgoing links.").size(12).color(DIM));
+            outgoing = outgoing.push(text("No outgoing links.").size(13).color(DIM));
         } else {
             for edge in &outgoing_edges {
                 if let Some(target) = edge.target
@@ -7680,7 +7699,7 @@ impl Notiz {
                         button(
                             column![
                                 text(&node.title).size(13).color(TEXT),
-                                text(&node.relative_path).size(11).color(DIM),
+                                text(&node.relative_path).size(12).color(DIM),
                             ]
                             .spacing(3),
                         )
@@ -7694,7 +7713,7 @@ impl Notiz {
                         container(
                             column![
                                 text(target).size(13).color(MUTED),
-                                text("unresolved link").size(11).color(DIM),
+                                text("unresolved link").size(12).color(DIM),
                             ]
                             .spacing(3),
                         )
@@ -7707,11 +7726,11 @@ impl Notiz {
         let mut tags = column![].spacing(5).width(Fill);
         if let Some(note) = &self.active_note {
             if note.tags.is_empty() {
-                tags = tags.push(text("No tags.").size(12).color(DIM));
+                tags = tags.push(text("No tags.").size(13).color(DIM));
             } else {
                 for tag in &note.tags {
                     tags = tags.push(
-                        container(text(format!("#{tag}")).size(12).color(INDIGO_LIGHT))
+                        container(text(format!("#{tag}")).size(13).color(INDIGO_LIGHT))
                             .padding([6, 8])
                             .width(Fill)
                             .style(|_| {
@@ -7730,7 +7749,8 @@ impl Notiz {
             row![
                 lucide_icon("\u{E102}").size(14).color(MUTED),
                 text(format!("BACKLINKS · {}", self.backlinks.len()))
-                    .size(11)
+                    .size(12)
+                    .font(UI_FONT_MEDIUM)
                     .color(MUTED),
             ]
             .spacing(7)
@@ -7739,7 +7759,8 @@ impl Notiz {
             row![
                 lucide_icon("\u{E102}").size(14).color(MUTED),
                 text(format!("OUTGOING LINKS · {}", outgoing_edges.len()))
-                    .size(11)
+                    .size(12)
+                    .font(UI_FONT_MEDIUM)
                     .color(MUTED),
             ]
             .spacing(7)
@@ -7747,7 +7768,7 @@ impl Notiz {
             outgoing,
             row![
                 lucide_icon("\u{E35C}").size(14).color(MUTED),
-                text("TAGS").size(11).color(MUTED),
+                text("TAGS").size(12).font(UI_FONT_MEDIUM).color(MUTED),
             ]
             .spacing(7)
             .align_y(iced::Alignment::Center),
@@ -7759,7 +7780,11 @@ impl Notiz {
         container(
             column![
                 row![
-                    text("Context").size(20).color(TEXT).width(Fill),
+                    text("Context")
+                        .size(20)
+                        .font(UI_FONT_MEDIUM)
+                        .color(TEXT)
+                        .width(Fill),
                     self.icon_button("\u{E432}", "Collapse context", Message::ToggleInspector),
                 ]
                 .spacing(2)
@@ -7776,7 +7801,13 @@ impl Notiz {
     }
 
     fn home_workspace(&self) -> Element<'_, Message> {
-        let mut recent = column![text("PICK UP WHERE YOU LEFT OFF").size(11).color(DIM)].spacing(8);
+        let mut recent = column![
+            text("PICK UP WHERE YOU LEFT OFF")
+                .size(12)
+                .font(UI_FONT_MEDIUM)
+                .color(DIM)
+        ]
+        .spacing(8);
         let mut notes = self.notes.iter().collect::<Vec<_>>();
         notes.sort_by_key(|note| std::cmp::Reverse(note.updated_at));
         for note in notes.into_iter().take(7) {
@@ -7786,12 +7817,12 @@ impl Notiz {
                         lucide_icon("\u{E0CC}").size(16).color(INDIGO),
                         column![
                             text(&note.title).size(14).color(TEXT),
-                            text(&note.relative_path).size(11).color(DIM),
+                            text(&note.relative_path).size(12).color(DIM),
                         ]
                         .spacing(3)
                         .width(Fill),
                         text(note.updated_at.format("%d/%m").to_string())
-                            .size(11)
+                            .size(12)
                             .color(DIM),
                     ]
                     .spacing(12)
@@ -7811,7 +7842,10 @@ impl Notiz {
             );
         }
         let content = column![
-            text("Your ideas, connected.").size(30).color(TEXT),
+            text("Your ideas, connected.")
+                .size(30)
+                .font(UI_FONT_MEDIUM)
+                .color(TEXT),
             text("A space to write, organize, and find your notes.")
                 .size(14)
                 .color(MUTED),
@@ -7842,7 +7876,7 @@ impl Notiz {
             recent,
             Space::new().height(16),
             text("Connect notes with [[links]] · Ctrl+N to create · Ctrl+K to search")
-                .size(11)
+                .size(12)
                 .color(DIM),
         ]
         .spacing(10)
@@ -7883,7 +7917,7 @@ impl Notiz {
                 .height(38)
                 .padding(8)
                 .style(theme::ghost_button),
-            text("Home").size(12),
+            text("Home").size(13),
             tooltip::Position::Bottom,
         )]
         .spacing(7)
@@ -7973,7 +8007,7 @@ impl Notiz {
                             .size(15)
                             .color(if active { INDIGO_LIGHT } else { DIM }),
                         text(label)
-                            .size(12)
+                            .size(13)
                             .color(if active { TEXT } else { MUTED }),
                     ]
                     .spacing(7)
@@ -8079,14 +8113,14 @@ impl Notiz {
                 };
                 if let Some(id) = target {
                     links = links.push(
-                        button(text(label).size(12))
+                        button(text(label).size(13))
                             .on_press(Message::Graph(graph::Message::SelectNode(id)))
                             .padding([8, 9])
                             .width(Fill)
                             .style(theme::ghost_button),
                     );
                 } else {
-                    links = links.push(container(text(label).size(12).color(DIM)).padding([8, 9]));
+                    links = links.push(container(text(label).size(13).color(DIM)).padding([8, 9]));
                 }
             }
             if !self
@@ -8097,20 +8131,20 @@ impl Notiz {
             {
                 links = links.push(
                     text("This note has no connections yet.")
-                        .size(12)
+                        .size(13)
                         .color(DIM),
                 );
             }
             container(
                 column![
-                    text(&node.title).size(16).color(TEXT),
-                    button(text("Open note").size(12))
+                    text(&node.title).size(16).font(UI_FONT_MEDIUM).color(TEXT),
+                    button(text("Open note").size(13))
                         .on_press(Message::OpenNote(node.id))
                         .padding([8, 10])
                         .style(theme::primary_button),
-                    text("RELATIONS").size(10).color(DIM),
+                    text("RELATIONS").size(11).font(UI_FONT_MEDIUM).color(DIM),
                     scrollable(links).height(Fill).style(theme::scrollbar),
-                    text("→ links to · ← linked from").size(10).color(DIM),
+                    text("→ links to · ← linked from").size(11).color(DIM),
                 ]
                 .spacing(14)
                 .padding(16),
@@ -8122,12 +8156,15 @@ impl Notiz {
         } else {
             container(
                 column![
-                    text("Explore your connections").size(15).color(TEXT),
+                    text("Explore your connections")
+                        .size(15)
+                        .font(UI_FONT_MEDIUM)
+                        .color(TEXT),
                     text("Select a note in the graph to see links coming in and going out.")
-                        .size(12)
+                        .size(13)
                         .color(MUTED),
                     text("Create relations in the text using [[Note name]].")
-                        .size(12)
+                        .size(13)
                         .color(DIM),
                 ]
                 .spacing(12)
@@ -8149,18 +8186,18 @@ impl Notiz {
             column![
                 row![
                     column![
-                        text("Notes graph").size(18).color(TEXT),
+                        text("Notes graph").size(18).font(UI_FONT_MEDIUM).color(TEXT),
                         text(format!("{} notes · {} relations · {unresolved} unlinked", self.graph.nodes.len(), self.graph.edges.len()))
-                            .size(11).color(MUTED),
+                            .size(12).color(MUTED),
                     ].spacing(4).width(Fill),
-                    button(text("Center").size(12)).on_press(Message::ResetGraphView)
+                    button(text("Center").size(13)).on_press(Message::ResetGraphView)
                         .padding([8, 10]).style(theme::ghost_button),
                     self.icon_button("\u{E145}", "Refresh relations", Message::RefreshRequested),
                 ].spacing(8).align_y(iced::Alignment::Center),
                 text("Drag a node to move · drag the background to pan · scroll to zoom · click to see relations · double-click to open")
-                    .size(11).color(DIM),
+                    .size(12).color(DIM),
                 graph_content,
-                text("Connections are created with [[Note name]] in Markdown.").size(11).color(MUTED),
+                text("Connections are created with [[Note name]] in Markdown.").size(12).color(MUTED),
                 self.status_bar(),
             ].spacing(12).padding(16),
         )
@@ -8182,7 +8219,7 @@ impl Notiz {
                 .height(28)
                 .padding(0)
                 .style(move |_, status| theme::note_button(active, status)),
-            text(hint).size(11),
+            text(hint).size(12),
             tooltip::Position::Bottom,
         )
         .into()
@@ -8253,7 +8290,7 @@ impl Notiz {
                         .unwrap_or_default(),
                     30
                 ))
-                .size(10)
+                .size(11)
                 .color(DIM)
                 .wrapping(iced::widget::text::Wrapping::None),
                 text(
@@ -8262,7 +8299,7 @@ impl Notiz {
                         .map(|note| note.relative_path.as_str())
                         .unwrap_or_default()
                 )
-                .size(11),
+                .size(12),
                 tooltip::Position::Bottom,
             ),
         ]
@@ -8281,7 +8318,7 @@ impl Notiz {
                     .size(14)
                     .color(TEXT),
                     text("The interface will stay available while the editor is prepared.")
-                        .size(11)
+                        .size(12)
                         .color(MUTED),
                 ]
                 .spacing(9)
@@ -8334,7 +8371,7 @@ impl Notiz {
                     .padding([7, 9])
                     .size(12)
                     .style(theme::inline_input),
-                text(result).size(11).color(DIM),
+                text(result).size(12).color(DIM),
                 button(text("↑").size(14))
                     .on_press(Message::NavigateNoteSearch(-1))
                     .padding([6, 9])
@@ -8424,17 +8461,17 @@ impl Notiz {
                             lucide_icon("\u{E0CC}").size(14).color(INDIGO),
                             column![
                                 text(&suggestion.title)
-                                    .size(12)
+                                    .size(13)
                                     .color(TEXT)
                                     .wrapping(iced::widget::text::Wrapping::None),
                                 text(&suggestion.path)
-                                    .size(10)
+                                    .size(11)
                                     .color(DIM)
                                     .wrapping(iced::widget::text::Wrapping::None),
                             ]
                             .spacing(2)
                             .width(Fill),
-                            text(if active { "Tab" } else { "" }).size(10).color(MUTED),
+                            text(if active { "Tab" } else { "" }).size(11).color(MUTED),
                         ]
                         .spacing(10)
                         .align_y(iced::Alignment::Center),
@@ -8453,10 +8490,10 @@ impl Notiz {
                 .min((size.height - popup_height - 12.0).max(12.0));
             let popup = container(
                 column![
-                    text("LINK NOTE").size(9).color(DIM),
+                    text("LINK NOTE").size(11).font(UI_FONT_MEDIUM).color(DIM),
                     suggestions,
                     text("↑ ↓ select · Tab complete · Esc dismiss")
-                        .size(10)
+                        .size(11)
                         .color(MUTED),
                 ]
                 .spacing(8)
@@ -8682,7 +8719,7 @@ impl Notiz {
         };
         container(
             column![
-                text(title).size(10).color(DIM),
+                text(title).size(11).color(DIM),
                 menu_row(
                     "\u{E0C9}",
                     "New note",
@@ -8772,12 +8809,12 @@ impl Notiz {
                 column![
                     text("Vault manager").size(19).color(TEXT),
                     text("Open an existing Markdown vault or create a new one.")
-                        .size(12)
+                        .size(13)
                         .color(MUTED),
                 ]
                 .spacing(4),
                 column![
-                    text("FOLDER PATH").size(10).color(DIM),
+                    text("FOLDER PATH").size(11).font(UI_FONT_MEDIUM).color(DIM),
                     text_input("/home/you/Notes", &self.vault_path_draft)
                         .id(vault_path_input_id())
                         .on_input(Message::VaultPathChanged)
@@ -8788,21 +8825,21 @@ impl Notiz {
                     text(
                         "Notiz stores Markdown files in this folder and keeps its index separately."
                     )
-                    .size(11)
+                    .size(12)
                     .color(DIM),
                 ]
                 .spacing(7),
                 row![
-                    button(text("Cancel").size(12))
+                    button(text("Cancel").size(13))
                         .on_press(Message::CloseOverlay)
                         .padding([9, 13])
                         .style(theme::ghost_button),
                     Space::new().width(Fill),
-                    button(text("Open vault").size(12))
+                    button(text("Open vault").size(13))
                         .on_press_maybe(valid.then_some(Message::OpenVaultRequested))
                         .padding([9, 13])
                         .style(theme::ghost_button),
-                    button(text("Create vault").size(12))
+                    button(text("Create vault").size(13))
                         .on_press_maybe(valid.then_some(Message::CreateVaultRequested))
                         .padding([9, 14])
                         .style(theme::primary_button),
@@ -8830,7 +8867,7 @@ impl Notiz {
         let mut results = column![].spacing(4).width(Fill);
         if entries.is_empty() {
             results = results.push(
-                container(text("No commands or notes found.").size(12).color(DIM)).padding(14),
+                container(text("No commands or notes found.").size(13).color(DIM)).padding(14),
             );
         } else {
             for (index, entry) in entries.into_iter().enumerate() {
@@ -8840,7 +8877,7 @@ impl Notiz {
                         row![
                             text(entry.label).size(13).color(TEXT),
                             Space::new().width(Fill),
-                            text(entry.hint).size(10).color(DIM),
+                            text(entry.hint).size(11).color(DIM),
                         ]
                         .align_y(iced::Alignment::Center),
                     )
@@ -8854,14 +8891,14 @@ impl Notiz {
         container(
             column![
                 row![
-                    text("Command Palette").size(11).color(MUTED),
+                    text("Command Palette").size(12).color(MUTED),
                     Space::new().width(Fill),
-                    text("ESC to close").size(10).color(DIM),
+                    text("ESC to close").size(11).color(DIM),
                 ],
                 input,
                 scrollable(results).height(390).style(theme::scrollbar),
                 text("↑↓ navigate  ·  Enter run  ·  Ctrl+K open/close")
-                    .size(10)
+                    .size(11)
                     .color(DIM),
             ]
             .spacing(10)
@@ -8944,9 +8981,9 @@ impl Notiz {
             ("● saved to Markdown", SUCCESS)
         };
         row![
-            text(&self.status).size(11).color(MUTED),
+            text(&self.status).size(12).color(MUTED),
             Space::new().width(Fill),
-            text(save_state.0).size(11).color(save_state.1),
+            text(save_state.0).size(12).color(save_state.1),
         ]
         .align_y(iced::Alignment::Center)
         .into()
@@ -9907,7 +9944,7 @@ fn shimmer_text<'a>(label: &str, anim: u32) -> Element<'a, Message> {
         let t = (wave + 1.0) / 2.0;
         let alpha = 0.45 + 0.55 * t;
         let color = Color { a: alpha, ..MUTED };
-        line = line.push(text(word.to_owned()).size(12).color(color));
+        line = line.push(text(word.to_owned()).size(13).color(color));
     }
     line.into()
 }
@@ -10234,7 +10271,7 @@ fn truncate_inline(text: &str, max: usize) -> String {
 
 fn date_separator<'a>(label: String) -> Element<'a, Message> {
     container(
-        container(text(label).size(11).color(MUTED))
+        container(text(label).size(12).color(MUTED))
             .padding([3, 10])
             .style(|_| theme::panel(SURFACE, BORDER, 10.0)),
     )
@@ -11375,6 +11412,15 @@ mod tests {
         // the user would read.
         assert_eq!(latest_reply_at(&messages), Some(10));
         assert_eq!(latest_reply_at(&[]), None);
+    }
+
+    #[test]
+    fn note_preview_strips_markdown_and_a_repeated_title() {
+        assert_eq!(
+            note_preview("Ideas", "# Ideas\n\nA quick note with **bold** text."),
+            "A quick note with bold text."
+        );
+        assert_eq!(note_preview("Other", "Plain body"), "Plain body");
     }
 
     #[test]
