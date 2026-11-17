@@ -6146,31 +6146,43 @@ impl Notiz {
             .into()
         } else {
             // Click a tile (big icon + name) to grant/revoke — no checkbox.
-            // Tiles share the row width equally so they never overflow or clip
-            // the sidebar, no matter how many plugins are connected.
-            let mut tiles = row![].spacing(8);
-            for id in &ready {
-                if let Some(spec) = plugins::spec(id) {
-                    let granted = editor.enabled_plugins.iter().any(|existing| existing == id);
-                    let pid = id.clone();
-                    let accent = if granted { plugin_brand(id) } else { MUTED };
+            // A fixed 3-column grid: squeezing every plugin into one row made
+            // the tiles too narrow, so names spilled past the tile borders.
+            // Each tile has the same width and height; short rows are padded
+            // with empty cells so columns stay aligned.
+            const COLUMNS: usize = 3;
+            let specs: Vec<_> = ready.iter().filter_map(|id| plugins::spec(id)).collect();
+            let mut grid = column![].spacing(8);
+            for chunk in specs.chunks(COLUMNS) {
+                let mut tiles = row![].spacing(8);
+                for spec in chunk {
+                    let id = spec.id.clone();
+                    let granted = editor.enabled_plugins.contains(&id);
+                    let accent = if granted { plugin_brand(&id) } else { MUTED };
                     let tile = column![
-                        plugin_glyph(id, 24.0, accent),
-                        text(spec.name)
-                            .size(11)
+                        plugin_glyph(&id, 24.0, accent),
+                        text(spec.name.clone())
+                            .size(12)
+                            .wrapping(iced::widget::text::Wrapping::None)
                             .color(if granted { TEXT } else { MUTED }),
                     ]
-                    .spacing(6)
+                    .spacing(7)
                     .align_x(iced::Alignment::Center);
                     tiles = tiles.push(
-                        button(container(tile).center_x(Fill).padding([10, 6]))
+                        button(container(tile).center(Fill).padding([10, 4]))
                             .width(Fill)
-                            .on_press(Message::ToggleAgentPlugin(pid, !granted))
+                            .height(76)
+                            .padding(0)
+                            .on_press(Message::ToggleAgentPlugin(id, !granted))
                             .style(move |theme, status| plugin_tile_button(theme, status, granted)),
                     );
                 }
+                for _ in chunk.len()..COLUMNS {
+                    tiles = tiles.push(Space::new().width(Fill).height(76));
+                }
+                grid = grid.push(tiles);
             }
-            tiles.into()
+            grid.into()
         };
         let plugins_field = field("Plugins", plugins_body);
 
