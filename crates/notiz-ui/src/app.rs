@@ -456,6 +456,10 @@ enum Message {
     ToolFinished(Uuid, Result<String, String>),
     /// Approve the pending write tool and execute it.
     ApproveTool,
+    /// The user edited a field (`to`, `subject`) of the pending email draft.
+    DraftField(&'static str, String),
+    /// The user edited the body of the pending email draft.
+    DraftBodyAction(text_editor::Action),
     /// Reject the pending write tool; tell the model it was declined.
     RejectTool,
     ClearChat,
@@ -735,6 +739,8 @@ struct Notiz {
     team_name_input: String,
     /// Multiline editor backing the agent's "function / role" field.
     agent_role: text_editor::Content,
+    /// Editable body of the pending email draft (mirrored into its `body` arg).
+    draft_body: text_editor::Content,
     /// Searchable model list for the agent editor's model picker.
     model_options: combo_box::State<String>,
     /// Searchable model list for the Voice (dictation) model picker.
@@ -753,6 +759,21 @@ struct PendingTool {
     account_id: Uuid,
     account_label: String,
     call: notiz_services::agents::ToolCall,
+    /// Whether the user changed the draft by hand in the approval card.
+    edited: bool,
+}
+
+/// Internal note telling the model the user hand-edited the draft, carrying
+/// the final fields so any further refinement starts from the user's version.
+const DRAFT_EDITED: &str = "[draft edited by user]";
+
+fn draft_edit_note(call: &notiz_services::agents::ToolCall) -> String {
+    format!(
+        "{DRAFT_EDITED} Current draft — to: {}\nsubject: {}\nbody:\n{}",
+        call.arg("to"),
+        call.arg("subject"),
+        call.arg("body")
+    )
 }
 
 /// An in-flight handoff from a lead agent to one of its teammates. The teammate
@@ -904,6 +925,7 @@ fn is_internal_message(message: &ChatMessage) -> bool {
             trimmed.starts_with("[tool result]")
                 || trimmed.starts_with("[tool error]")
                 || trimmed.starts_with("[tool declined")
+                || trimmed.starts_with(DRAFT_EDITED)
                 || trimmed.starts_with("[teammate reply]")
                 || trimmed.starts_with("[handoff")
                 // A routine's prompt is injected as a User turn so the model
@@ -1298,6 +1320,7 @@ impl Notiz {
                 plugin_api_key: std::collections::HashMap::new(),
                 team_name_input: String::new(),
                 agent_role: text_editor::Content::new(),
+                draft_body: text_editor::Content::new(),
                 model_options: combo_box::State::new(Vec::new()),
                 voice_models: combo_box::State::new(Vec::new()),
                 voice_loading_models: false,
@@ -1646,6 +1669,10 @@ impl Notiz {
                 };
                 // Round to avoid float drift piling up over many presses.
                 self.ui_scale = (self.ui_scale * 100.0).round() / 100.0;
+            }
+            Message::Undo | Message::Redo if self.app_view == AppView::Agents => {
+                // In Agents, Ctrl+Z belongs to the focused field (chat or email
+                // draft), never to the note hidden behind the Notes tab.
             }
             Message::Undo => return self.apply_history(true),
             Message::Redo => return self.apply_history(false),
@@ -2693,6 +2720,16 @@ impl Notiz {
                 if let Some(stale) = self.pending_tool.take() {
                     self.chat_activity = None;
                     if stale.plugin_id != "schedule_routine" {
+                        // Hand edits must survive a chat refinement: the model
+                        // re-drafts from the user's version, not its own.
+                        if stale.edited {
+                            self.chat_messages.push(ChatMessage {
+                                role: ChatRole::User,
+                                content: draft_edit_note(&stale.call),
+                                at: None,
+                                usage: None,
+                            });
+                        }
                         self.chat_messages.push(ChatMessage {
                             role: ChatRole::User,
                             content: TOOL_SUPERSEDED.to_owned(),
@@ -2928,10 +2965,37 @@ impl Notiz {
                 self.persist_history(agent_id);
                 return self.fire_completion(agent_id);
             }
+            Message::DraftField(key, value) => {
+                if let Some(pending) = self.pending_tool.as_mut() {
+                    pending.call.args.insert(key.to_owned(), value);
+                    pending.edited = true;
+                }
+            }
+            Message::DraftBodyAction(action) => {
+                let edit = action.is_edit();
+                self.draft_body.perform(action);
+                if edit && let Some(pending) = self.pending_tool.as_mut() {
+                    let body = self.draft_body.text();
+                    // `text()` adds a trailing newline; keep the body as typed.
+                    let body = body.strip_suffix('\n').unwrap_or(&body).to_owned();
+                    pending.call.args.insert("body".to_owned(), body);
+                    pending.edited = true;
+                }
+            }
             Message::ApproveTool => {
                 if let Some(pending) = self.pending_tool.take() {
                     if pending.plugin_id == "schedule_routine" {
                         return self.save_routine_from(pending);
+                    }
+                    if pending.edited {
+                        // Record what was actually sent so later turns see the
+                        // user's final wording, not the model's first draft.
+                        self.chat_messages.push(ChatMessage {
+                            role: ChatRole::User,
+                            content: draft_edit_note(&pending.call),
+                            at: None,
+                            usage: None,
+                        });
                     }
                     return self.execute_tool(pending);
                 }
@@ -4056,6 +4120,7 @@ impl Notiz {
                 account_id: Uuid::nil(),
                 account_label: String::new(),
                 call,
+                edited: false,
             });
             return Some(Task::none());
         }
@@ -4097,6 +4162,7 @@ impl Notiz {
                 account_id: Uuid::nil(),
                 account_label: String::new(),
                 call,
+                edited: false,
             };
             if write {
                 self.chat_sending = false;
@@ -4140,11 +4206,14 @@ impl Notiz {
             account_id: account.id,
             account_label: account.label.clone(),
             call,
+            edited: false,
         };
 
         if write {
-            // Write tools wait for the user's Approve in the chat.
+            // Write tools wait for the user's Approve in the chat. Email drafts
+            // load into the inline editor so the user can tweak them in place.
             self.chat_sending = false;
+            self.draft_body = text_editor::Content::with_text(pending.call.arg("body"));
             self.pending_tool = Some(pending);
             Some(Task::none())
         } else {
@@ -5851,7 +5920,7 @@ impl Notiz {
     /// layout (header + recipient + body); other tools fall back to a labeled
     /// argument list. The real API call fires only when the user approves
     /// (see [`Message::ApproveTool`]).
-    fn approval_card<'a>(&self, pending: &'a PendingTool) -> Element<'a, Message> {
+    fn approval_card<'a>(&'a self, pending: &'a PendingTool) -> Element<'a, Message> {
         let body: Element<'a, Message> = if pending.call.tool == "send_email" {
             self.email_preview(pending)
         } else if pending.call.tool == "schedule_routine" {
@@ -5911,7 +5980,7 @@ impl Notiz {
     }
 
     /// The email draft laid out like a mail client, shown before sending.
-    fn email_preview<'a>(&self, pending: &'a PendingTool) -> Element<'a, Message> {
+    fn email_preview<'a>(&'a self, pending: &'a PendingTool) -> Element<'a, Message> {
         let arg = |key: &str| pending.call.arg(key);
         let divider = || {
             container(Space::new().height(1.0).width(Fill)).style(|_| container::Style {
@@ -5926,31 +5995,50 @@ impl Notiz {
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center);
-        let field = |label: &'static str, value: String| {
+        // Every field is editable in place (like GrokBot): it reads as plain
+        // text and becomes an input on click. Send uses whatever is shown.
+        let field = |label: &'static str, key: &'static str| {
             row![
                 text(label).size(13).color(DIM).width(44.0),
-                text(value).size(13).color(TEXT).width(Fill),
+                text_input("", arg(key))
+                    .on_input(move |value| Message::DraftField(key, value))
+                    .size(13)
+                    .padding([3, 6])
+                    .width(Fill)
+                    .style(theme::draft_input),
             ]
-            .spacing(10)
+            .spacing(4)
             .align_y(iced::Alignment::Center)
         };
-        // The body is selectable so the user can copy it before sending.
-        let body = iced_selection::text(arg("body").to_owned())
+        let subject = text_input("Subject", arg("subject"))
+            .on_input(|value| Message::DraftField("subject", value))
+            .size(16)
+            .padding([3, 6])
+            .width(Fill)
+            .style(theme::draft_input);
+        let body = text_editor(&self.draft_body)
+            .on_action(Message::DraftBodyAction)
             .size(14)
             .line_height(1.55)
-            .style(|_: &iced::Theme| iced_selection::text::Style {
-                color: Some(TEXT),
-                selection: Color::from_rgba(1.0, 0.78, 0.60, 0.42),
-            });
+            .padding([4, 6])
+            .style(theme::draft_editor);
         column![
             header,
-            text(arg("subject").to_owned()).size(16).color(TEXT),
-            field("From", pending.account_label.clone()),
-            field("To", arg("to").to_owned()),
+            subject,
+            row![
+                text("From").size(13).color(DIM).width(44.0),
+                text(pending.account_label.clone())
+                    .size(13)
+                    .color(TEXT)
+                    .width(Fill),
+            ]
+            .spacing(10)
+            .align_y(iced::Alignment::Center),
+            field("To", "to"),
             divider(),
             body,
         ]
-        .spacing(10)
+        .spacing(8)
         .into()
     }
 
@@ -10832,6 +10920,7 @@ mod tests {
     fn undo_and_redo_restore_the_editor_buffer_within_the_active_note() {
         let mut workspace = TestWorkspace::new();
         let app = &mut workspace.app;
+        app.app_view = AppView::Notes;
         let typed = ['H', 'i'];
         for ch in typed {
             let _ = app.update(Message::EditorAction(text_editor::Action::Edit(
@@ -11595,12 +11684,35 @@ mod tests {
                     .into_iter()
                     .collect(),
             },
+            edited: false,
         });
+        // The user edits the draft in place before asking for a refinement.
+        let _ = app.update(Message::DraftField("subject", "Hand-written".to_owned()));
+        app.draft_body = text_editor::Content::with_text("old");
+        app.draft_body
+            .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        let _ = app.update(Message::DraftBodyAction(text_editor::Action::Edit(
+            text_editor::Edit::Insert('!'),
+        )));
+        {
+            let pending = app.pending_tool.as_ref().unwrap();
+            assert!(pending.edited);
+            assert_eq!(pending.call.arg("subject"), "Hand-written");
+            assert_eq!(pending.call.arg("body"), "old!");
+        }
         // The user types a refinement instead of approving.
         app.chat_input = "make it shorter".to_owned();
         let _ = app.update(Message::SendChat);
         // The stale card is gone and nothing is left awaiting approval.
         assert!(app.pending_tool.is_none());
+        // The hand edits reach the model (internally, not as a bubble) so it
+        // refines the user's version.
+        assert!(app.chat_messages.iter().any(|m| {
+            is_internal_message(m)
+                && m.content.starts_with(DRAFT_EDITED)
+                && m.content.contains("Hand-written")
+                && m.content.contains("old!")
+        }));
         // The decline is recorded internally (not a visible bubble), and the
         // new instruction is the last turn.
         assert!(

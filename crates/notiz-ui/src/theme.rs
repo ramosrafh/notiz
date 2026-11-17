@@ -415,6 +415,55 @@ pub fn text_editor(
     }
 }
 
+/// Draft fields in the email approval card: read like plain text, hint on hover,
+/// and show a soft frame while editing — edit in place, no Edit button.
+fn draft_frame(hovered: bool, focused: bool) -> (Background, Border) {
+    let background = if focused || hovered {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.04)
+    } else {
+        Color::TRANSPARENT
+    };
+    let border = Border {
+        color: if focused { BORDER } else { Color::TRANSPARENT },
+        width: 1.0,
+        radius: 6.0.into(),
+    };
+    (Background::Color(background), border)
+}
+
+pub fn draft_input(_theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let (background, border) = draft_frame(
+        matches!(status, text_input::Status::Hovered),
+        matches!(status, text_input::Status::Focused { .. }),
+    );
+    text_input::Style {
+        background,
+        border,
+        icon: MUTED,
+        placeholder: DISABLED,
+        value: TEXT,
+        selection: Color::from_rgba(1.0, 0.78, 0.60, 0.42),
+    }
+}
+
+pub fn draft_editor(
+    _theme: &Theme,
+    status: iced::widget::text_editor::Status,
+) -> iced::widget::text_editor::Style {
+    use iced::widget::text_editor::Status;
+    let (background, border) = draft_frame(
+        matches!(status, Status::Hovered),
+        matches!(status, Status::Focused { .. }),
+    );
+    iced::widget::text_editor::Style {
+        background,
+        border,
+        placeholder: DISABLED,
+        value: TEXT,
+        selection: Color::from_rgba(1.0, 0.78, 0.60, 0.42),
+    }
+}
+
 pub fn inline_input(_theme: &Theme, status: text_input::Status) -> text_input::Style {
     let focused = matches!(status, text_input::Status::Focused { .. });
     text_input::Style {
