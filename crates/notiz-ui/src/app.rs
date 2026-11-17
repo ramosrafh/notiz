@@ -4056,14 +4056,31 @@ impl Notiz {
     /// being run (read) or when an approval card is shown (write); `None` means
     /// the reply is ordinary prose to display.
     fn handle_tool_reply(&mut self, agent_id: Uuid, reply: &str) -> Option<Task<Message>> {
-        let call = notiz_services::agents::parse_tool_call(reply)?;
-        // Record the intent so the transcript shows what the agent did. A
-        // lead-in sentence renders as a normal timestamped bubble.
-        let at = notiz_services::agents::tool_call_preamble(reply)
-            .map(|_| chrono::Utc::now().timestamp());
+        let (call, recovered_email) =
+            if let Some(call) = notiz_services::agents::parse_tool_call(reply) {
+                (call, false)
+            } else {
+                let call = notiz_services::agents::parse_email_draft(reply)?;
+                // Some local models follow the email-writing instruction in prose
+                // instead of emitting JSON. Normalize that draft into the same
+                // approval path; it is still never sent without clicking Send.
+                (call, true)
+            };
+        // Record the intent internally. A recovered prose draft is normalized to
+        // JSON so the full prose is not duplicated above the approval card.
+        let at = if recovered_email {
+            None
+        } else {
+            notiz_services::agents::tool_call_preamble(reply)
+                .map(|_| chrono::Utc::now().timestamp())
+        };
         self.chat_messages.push(ChatMessage {
             role: ChatRole::Assistant,
-            content: reply.to_owned(),
+            content: if recovered_email {
+                call.to_json()
+            } else {
+                reply.to_owned()
+            },
             at,
             usage: None,
         });

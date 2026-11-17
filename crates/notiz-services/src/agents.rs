@@ -1160,6 +1160,11 @@ impl ToolCall {
     pub fn arg(&self, key: &str) -> &str {
         self.args.get(key).map(String::as_str).unwrap_or("")
     }
+    /// Record a recovered draft in the transcript just like a model tool call.
+    pub fn to_json(&self) -> String {
+        serde_json::json!({ "tool": self.tool, "account": self.account, "args": self.args })
+            .to_string()
+    }
 }
 
 /// Returns the first balanced `{...}` slice of `s`, which must start with `{`.
@@ -1254,6 +1259,87 @@ pub fn visible_stream_text(text: &str) -> &str {
     text
 }
 
+/// Recovers the common human-readable email draft format emitted by a model
+/// that missed the JSON tool protocol. This only creates a pending `send_email`
+/// call; the UI still requires explicit approval before anything is sent.
+pub fn parse_email_draft(reply: &str) -> Option<ToolCall> {
+    // Keep indices tied to the original string; Unicode case folding can
+    // change byte offsets. Only recognize fields at the start of a line.
+    let mut remaining = reply;
+    let mut previous = "";
+    let subject = loop {
+        let (line, rest) = remaining.split_once('\n')?;
+        remaining = rest;
+        let line = line.trim();
+        if let Some((label, value)) = line.split_once(':')
+            && matches!(
+                label.trim_matches('*').to_ascii_lowercase().as_str(),
+                "assunto" | "subject"
+            )
+        {
+            break value.strip_prefix("**").unwrap_or(value).trim();
+        }
+        if !line.is_empty() {
+            previous = line;
+        }
+    };
+    let recipient = recipient_from_draft_line(previous)?;
+    let body = remaining.trim();
+    if subject.is_empty() || body.is_empty() {
+        return None;
+    }
+    Some(ToolCall {
+        tool: "send_email".to_owned(),
+        account: None,
+        args: [
+            ("to".to_owned(), recipient.to_owned()),
+            ("subject".to_owned(), subject.to_owned()),
+            ("body".to_owned(), body.to_owned()),
+        ]
+        .into_iter()
+        .collect(),
+    })
+}
+
+fn recipient_from_draft_line(line: &str) -> Option<&str> {
+    let lower = line.to_ascii_lowercase();
+    let value = if let Some((label, value)) = line.split_once(':')
+        && matches!(
+            label.trim_matches('*').to_ascii_lowercase().as_str(),
+            "to" | "para" | "recipient" | "destinatário"
+        ) {
+        value.strip_prefix("**").unwrap_or(value).trim()
+    } else {
+        let (start, end) = [
+            ("o destinatário deve ser ", ", com esta mensagem:"),
+            ("the recipient should be ", ", with this message:"),
+        ]
+        .into_iter()
+        .find_map(|(prefix, suffix)| {
+            let start = lower.rfind(prefix)? + prefix.len();
+            lower
+                .ends_with(suffix)
+                .then_some((start, lower.len() - suffix.len()))
+        })?;
+        line.get(start..end)?.trim()
+    };
+    // Refuse ambiguous recipients rather than guessing from addresses in prose.
+    let address = value.trim_matches(['*', '<', '>', '`']);
+    let (local, domain) = address.split_once('@')?;
+    (!local.is_empty()
+        && local
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".!#$%&'+-/=?^_`{|}~".contains(&c))
+        && domain.contains('.')
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        }))
+    .then_some(address)
+}
+
 /// Parses a tool call from a model reply. The agent is instructed to answer
 /// with a single JSON object `{"tool":..,"account":..,"args":{..}}` (optionally
 /// fenced in ```json) when it wants to use a tool. Returns `None` for ordinary
@@ -1329,6 +1415,14 @@ pub fn tools_prompt(
         };
         prompt.push_str(&format!("- {}: {}{}\n", tool.name, tool.description, gate));
     }
+    if tools.iter().any(|tool| tool.name == "send_email") {
+        prompt.push_str(
+            "For a request to send, reply to, or revise an email draft, emit a send_email JSON \
+             call with the complete recipient, subject, and body, not a draft in prose. The UI \
+             shows an editable preview; nothing is sent until the user clicks Send. Do not claim \
+             that the email was sent until a tool result confirms it.\n",
+        );
+    }
     // Scheduling is always available: the app runs the saved prompt on an
     // interval. It is a write tool (the user approves before it is saved).
     prompt.push_str(
@@ -1373,9 +1467,8 @@ pub fn tools_prompt(
              from:xverum) and read the first result; do NOT put dates like 8/11 or words \
              translated from the user's language into the query (emails are often in English); \
              use after:YYYY/MM/DD before:YYYY/MM/DD for dates, to:me for mail addressed to the \
-             user. read_email{id},\
-             send_email{to,subject,body}, list_events{max,days_back} (days_back looks that \
-             many days into the past, default 7, for finished meetings), \
+             user. read_email{id}, send_email{to,subject,body}, list_events{max,days_back} \
+             (days_back looks that many days into the past, default 7, for finished meetings), \
              read_notes{doc_id} (reads a meeting's attached notes doc; use the doc_id shown \
              by list_events), create_event{summary,start,end} (RFC3339 times). \
              list_spaces{} (ClickUp: lists workspaces/spaces/folders/lists with their ids — \
@@ -1699,6 +1792,21 @@ mod tests {
         // A JSON array arg is preserved as its compact text so downstream code
         // (parse_daily_hours) can read the hours out of it.
         assert_eq!(call.arg("daily_hours"), "[9,12,15,18]");
+    }
+
+    #[test]
+    fn parse_email_draft_recovers_prose_without_sending() {
+        let reply = "Vou enviar agora. O destinatário deve ser **jorune@coresignal.com**, com esta mensagem:\n\n**Assunto:** Re: Inquiry | Driva\n\nHi Jorūnė,\n\nThursday at 11h works for me.\n\nBest,\nRafael";
+        let call = parse_email_draft(reply).expect("prose draft should be recovered");
+        assert_eq!(call.tool, "send_email");
+        assert_eq!(call.arg("to"), "jorune@coresignal.com");
+        assert_eq!(call.arg("subject"), "Re: Inquiry | Driva");
+        assert!(call.arg("body").contains("Thursday at 11h"));
+    }
+
+    #[test]
+    fn parse_email_draft_ignores_normal_prose() {
+        assert!(parse_email_draft("The subject is useful and the recipient agreed.").is_none());
     }
 
     #[test]
