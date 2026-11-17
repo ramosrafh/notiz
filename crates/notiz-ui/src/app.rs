@@ -2695,7 +2695,7 @@ impl Notiz {
                     if stale.plugin_id != "schedule_routine" {
                         self.chat_messages.push(ChatMessage {
                             role: ChatRole::User,
-                            content: "[tool declined by user]".to_owned(),
+                            content: TOOL_SUPERSEDED.to_owned(),
                             at: None,
                             usage: None,
                         });
@@ -2940,7 +2940,7 @@ impl Notiz {
                 if let Some(pending) = self.pending_tool.take() {
                     self.chat_messages.push(ChatMessage {
                         role: ChatRole::User,
-                        content: "[tool declined by user]".to_owned(),
+                        content: TOOL_DECLINED.to_owned(),
                         at: None,
                         usage: None,
                     });
@@ -10077,7 +10077,55 @@ const CHARS_PER_TOKEN: usize = 4;
 /// for the model's reply. Small local NPU models expose ~4k-token windows, so
 /// we keep the transcript well under that; large cloud models are unaffected in
 /// practice because real chats rarely exceed this.
-const CONTEXT_CHAR_BUDGET: usize = 9000;
+const CONTEXT_CHAR_BUDGET: usize = 16_000;
+/// Tool results from earlier exchanges are cut to this many characters in the
+/// context: the model already answered from them, and resending every full
+/// search result evicted the actual conversation (drafts, the user's request)
+/// from the window — the agent then "lost the thread".
+const OLD_TOOL_RESULT_CHARS: usize = 600;
+/// Stored when the user types a new message while a draft awaits approval.
+const TOOL_SUPERSEDED: &str = "[tool declined by user: they want changes to this draft. Apply \
+     their next message to the same draft and propose the revised tool call again; do not search \
+     again unless they ask]";
+/// Stored when the user presses Cancel on a pending tool call.
+const TOOL_DECLINED: &str =
+    "[tool declined by user: do not retry this action unless the user asks again]";
+
+/// Index of the latest message the user actually typed (not a tool result,
+/// declined marker or routine prompt) — the start of the current exchange.
+fn current_exchange_start(history: &[ChatMessage]) -> Option<usize> {
+    history
+        .iter()
+        .rposition(|m| m.role == ChatRole::User && !is_internal_message(m))
+}
+
+/// Shortens tool results that belong to earlier exchanges so the context keeps
+/// the conversation itself; results of the current exchange stay whole.
+fn condense_old_tool_results(history: &[ChatMessage]) -> Vec<ChatMessage> {
+    let current = current_exchange_start(history).unwrap_or(0);
+    history
+        .iter()
+        .enumerate()
+        .map(|(index, message)| {
+            let mut message = message.clone();
+            if index < current
+                && message.role == ChatRole::User
+                && message.content.trim_start().starts_with("[tool result]")
+                && message.content.len() > OLD_TOOL_RESULT_CHARS
+            {
+                let cut = (0..=OLD_TOOL_RESULT_CHARS)
+                    .rev()
+                    .find(|&i| message.content.is_char_boundary(i))
+                    .unwrap_or(0);
+                message.content.truncate(cut);
+                message
+                    .content
+                    .push_str("\n… [older tool result truncated]");
+            }
+            message
+        })
+        .collect()
+}
 
 /// Picks the most recent conversation turns that fit within
 /// [`CONTEXT_CHAR_BUDGET`], after accounting for the system messages already
@@ -10090,10 +10138,15 @@ fn context_window(history: &[ChatMessage], prefix: &[ChatMessage]) -> Vec<ChatMe
         / CHARS_PER_TOKEN.max(1)
         * CHARS_PER_TOKEN;
     let mut remaining = CONTEXT_CHAR_BUDGET.saturating_sub(used);
+    let history = condense_old_tool_results(history);
+    // The current exchange (the user's latest message and the tool calls that
+    // followed) is always sent whole: dropping it is what made the agent answer
+    // a different question than the one just asked.
+    let must_keep = current_exchange_start(&history).unwrap_or(history.len().saturating_sub(1));
     let mut picked = Vec::new();
-    for message in history.iter().rev() {
+    for (index, message) in history.iter().enumerate().rev() {
         let cost = message.content.len();
-        if !picked.is_empty() && cost > remaining {
+        if index < must_keep && cost > remaining {
             break;
         }
         remaining = remaining.saturating_sub(cost);
@@ -11553,9 +11606,42 @@ mod tests {
         assert!(
             app.chat_messages
                 .iter()
-                .any(|m| m.content == "[tool declined by user]" && is_internal_message(m))
+                .any(|m| m.content == TOOL_SUPERSEDED && is_internal_message(m))
         );
         assert_eq!(app.chat_messages.last().unwrap().content, "make it shorter");
+    }
+
+    #[test]
+    fn current_exchange_is_kept_whole_and_old_tool_results_are_condensed() {
+        let user = |t: &str| ChatMessage::now(ChatRole::User, t.to_owned());
+        let bot = |t: &str| ChatMessage::now(ChatRole::Assistant, t.to_owned());
+        let result = format!("[tool result]\n{}", "r".repeat(3800));
+        let mut history = Vec::new();
+        // Earlier exchanges that each pulled a large search result.
+        for i in 0..6 {
+            history.push(user(&format!("question {i}")));
+            history.push(bot("{\"tool\":\"search_email\"}"));
+            history.push(user(&result));
+            history.push(bot(&format!("answer {i}")));
+        }
+        history.push(user("draft a reply"));
+        history.push(bot("Draft{\"tool\":\"send_email\"}"));
+        history.push(user(TOOL_SUPERSEDED));
+        history.push(user("accept the time instead"));
+        history.push(bot("{\"tool\":\"search_email\"}"));
+        history.push(user(&result));
+        let picked = context_window(&history, &[]);
+        let texts: Vec<&str> = picked.iter().map(|m| m.content.as_str()).collect();
+        // The question being answered and its fresh result are sent whole…
+        assert!(texts.contains(&"accept the time instead"));
+        assert_eq!(picked.last().unwrap().content, result);
+        // …and the draft being refined still fits because old results shrink.
+        assert!(texts.contains(&"Draft{\"tool\":\"send_email\"}"));
+        assert!(
+            picked[..picked.len() - 1]
+                .iter()
+                .all(|m| m.content.len() <= OLD_TOOL_RESULT_CHARS + 40)
+        );
     }
 
     #[test]
