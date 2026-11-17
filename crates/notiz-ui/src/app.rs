@@ -60,6 +60,11 @@ const UI_FONT_MEDIUM: Font = Font {
     weight: iced::font::Weight::Medium,
     ..Font::with_name("Inter")
 };
+/// Inter semibold: an agent name with unread replies.
+const UI_FONT_BOLD: Font = Font {
+    weight: iced::font::Weight::Semibold,
+    ..Font::with_name("Inter")
+};
 const CODE_FONT: Font = Font::with_name("JetBrains Mono");
 
 pub fn run(services: AppServices) -> iced::Result {
@@ -381,6 +386,8 @@ enum Message {
     CloseWindow(iced::window::Id),
     /// The window was resized; carries the new width (for right-anchored overlays).
     WindowResized(f32),
+    /// The window gained (`true`) or lost keyboard focus.
+    WindowFocus(bool),
     PaletteQueryChanged(String),
     PaletteMove(i32),
     PaletteSubmit,
@@ -669,6 +676,9 @@ struct Notiz {
     /// the user scrolls up, so streaming deltas stop yanking the view down, and
     /// back to true once they scroll near the bottom again.
     chat_at_bottom: bool,
+    /// Whether the app window has keyboard focus. A reply arriving while the
+    /// window is unfocused stays unread even if its chat is open.
+    window_focused: bool,
     /// How many of the most recent messages to render. The full history lives in
     /// `chat_messages`; we only build widgets for the tail and reveal older
     /// turns in pages (WhatsApp-style "Load earlier messages") so a long chat
@@ -942,6 +952,26 @@ fn handoff_instruction(message: &ChatMessage) -> Option<(String, String)> {
     Some((name.trim().to_owned(), instruction.trim().to_owned()))
 }
 
+/// Timestamp of the newest visible assistant reply — ignoring tool calls and
+/// silent `[NO_UPDATE]` turns, which the user never sees as messages.
+fn latest_reply_at(messages: &[ChatMessage]) -> Option<i64> {
+    messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == ChatRole::Assistant && !is_internal_message(m))
+        .find_map(|m| m.at)
+}
+
+/// A small accent dot marking unread agent replies. The ring in the sidebar
+/// colour separates it from whatever it overlaps (a face, a label).
+fn unread_dot<'a>(size: f32) -> Element<'a, Message> {
+    container(Space::new().width(size).height(size))
+        .width(size)
+        .height(size)
+        .style(|_| theme::badge(INDIGO_LIGHT))
+        .into()
+}
+
 /// If an assistant message is an alert (`[alert] Title` optionally followed by
 /// body lines), returns `(title, body)`. These render as a highlighted card so
 /// time-sensitive agenda/schedule changes stand out from ordinary prose.
@@ -1116,8 +1146,23 @@ impl Notiz {
         );
         let agent_store =
             AgentStore::open_default().unwrap_or_else(|_| AgentStore::at("agents.json"));
-        let agent_config = agent_store.load().unwrap_or_default();
+        let mut agent_config = agent_store.load().unwrap_or_default();
         let agent_memory = AgentMemoryStore::for_vault(services.vault_path());
+        // Agents without a "read until" marker (first run after the unread
+        // feature shipped) start with their existing history counted as read,
+        // so they don't all light up at once.
+        let mut seeded = false;
+        for agent in &agent_config.agents {
+            if !agent_config.read_until.contains_key(&agent.id)
+                && let Some(at) = latest_reply_at(&agent_memory.load_history(agent.id))
+            {
+                agent_config.read_until.insert(agent.id, at);
+                seeded = true;
+            }
+        }
+        if seeded {
+            let _ = agent_store.save(&agent_config);
+        }
         let chat_agent = agent_config
             .selected_agent
             .or_else(|| agent_config.agents.first().map(|agent| agent.id));
@@ -1228,6 +1273,7 @@ impl Notiz {
                 chat_input: String::new(),
                 chat_sending: false,
                 chat_at_bottom: true,
+                window_focused: true,
                 dictation: None,
                 transcribing: false,
                 compacting: false,
@@ -1261,6 +1307,14 @@ impl Notiz {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.update_inner(message);
+        // Whatever just happened (a reply landed, the user switched agents or
+        // scrolled), the conversation on screen counts as read.
+        self.mark_open_chat_read();
+        task
+    }
+
+    fn update_inner(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Initialized(result) => match result {
                 Ok(snapshot) => {
@@ -2287,6 +2341,9 @@ impl Notiz {
                 // Treat "near the bottom" as pinned so a trailing line or the
                 // scrollbar's own rounding doesn't unpin mid-stream.
                 self.chat_at_bottom = ratio >= 0.985;
+            }
+            Message::WindowFocus(focused) => {
+                self.window_focused = focused;
             }
             Message::ChatRevealOlder => {
                 // Anchor the oldest loaded turn: new messages and compaction
@@ -3547,6 +3604,48 @@ impl Notiz {
                 .agent_memory
                 .save_history(agent_id, &self.chat_messages);
         }
+    }
+
+    /// Marks the open conversation read when the user can actually see its
+    /// newest message: Agents view, window focused, chat pinned to the bottom.
+    /// Persists only when the marker moves, so most updates are a no-op.
+    fn mark_open_chat_read(&mut self) {
+        if self.app_view != AppView::Agents || !self.window_focused || !self.chat_at_bottom {
+            return;
+        }
+        let Some(agent) = self.chat_agent else {
+            return;
+        };
+        let Some(latest) = latest_reply_at(&self.chat_messages) else {
+            return;
+        };
+        let read = self
+            .agent_config
+            .read_until
+            .get(&agent)
+            .copied()
+            .unwrap_or(0);
+        if latest > read {
+            self.agent_config.read_until.insert(agent, latest);
+            self.persist_agents();
+        }
+    }
+
+    /// Whether `agent` has replies newer than its "read until" marker. The open
+    /// chat uses the in-memory messages; other agents read their saved history.
+    fn agent_unread(&self, agent: Uuid) -> bool {
+        let latest = if self.chat_agent == Some(agent) {
+            latest_reply_at(&self.chat_messages)
+        } else {
+            latest_reply_at(&self.agent_memory.load_history(agent))
+        };
+        let read = self
+            .agent_config
+            .read_until
+            .get(&agent)
+            .copied()
+            .unwrap_or(0);
+        latest.is_some_and(|at| at > read)
     }
 
     /// The shared cross-agent memory block for the system prompt, or `None`
@@ -4837,7 +4936,7 @@ impl Notiz {
             .height(76)
             .align_x(iced::alignment::Horizontal::Right)
             .align_y(iced::alignment::Vertical::Bottom);
-            let avatar = stack![
+            let mut avatar = stack![
                 container(face)
                     .width(76)
                     .height(76)
@@ -4845,6 +4944,17 @@ impl Notiz {
                     .center_y(76),
                 badge
             ];
+            // Unread: an accent dot top-right (the star sits bottom-right).
+            if self.agent_unread(agent.id) {
+                avatar = avatar.push(
+                    container(unread_dot(14.0))
+                        .width(76)
+                        .height(76)
+                        .padding([4, 4])
+                        .align_x(iced::alignment::Horizontal::Right)
+                        .align_y(iced::alignment::Vertical::Top),
+                );
+            }
             let hero = button(
                 column![
                     avatar,
@@ -4946,19 +5056,28 @@ impl Notiz {
     /// A single non-lead agent card for the rail: face + name + preview line.
     fn agent_rail_card(&self, agent: &Agent) -> Element<'_, Message> {
         let selected = self.chat_agent == Some(agent.id);
+        let unread = self.agent_unread(agent.id);
         let accent = agent_color(&agent.color);
-        let avatar = container(agent_face::face(
-            agent_face::seed_from(&agent.icon),
-            accent,
-            34.0,
-        ))
-        .width(34)
-        .height(34);
+        let face = agent_face::face(agent_face::seed_from(&agent.icon), accent, 34.0);
+        // Unread: a small accent dot on the face's top-right corner.
+        let avatar: Element<'_, Message> = if unread {
+            stack![
+                container(face).width(34).height(34),
+                container(unread_dot(11.0))
+                    .width(34)
+                    .height(34)
+                    .align_x(iced::alignment::Horizontal::Right)
+                    .align_y(iced::alignment::Vertical::Top),
+            ]
+            .into()
+        } else {
+            container(face).width(34).height(34).into()
+        };
         let preview = self.agent_preview(agent.id);
         let mut titled = column![
             text(agent.name.clone())
                 .size(15)
-                .font(UI_FONT_MEDIUM)
+                .font(if unread { UI_FONT_BOLD } else { UI_FONT_MEDIUM })
                 .color(TEXT),
         ]
         .spacing(2)
@@ -4968,7 +5087,8 @@ impl Notiz {
             titled = titled.push(
                 text(preview)
                     .size(12)
-                    .color(MUTED)
+                    // Unread previews read brighter so they stand out.
+                    .color(if unread { TEXT } else { MUTED })
                     .wrapping(iced::widget::text::Wrapping::None),
             );
         }
@@ -7038,14 +7158,23 @@ impl Notiz {
             .into(),
             None => lucide_icon("\u{E125}").size(13).into(),
         };
-        let agents = button(
-            row![agents_icon, text("Agents").size(12)]
-                .spacing(6)
-                .align_y(iced::Alignment::Center),
-        )
-        .on_press(Message::SetAppView(AppView::Agents))
-        .padding([5, 10])
-        .style(move |_theme, _status| theme::segment_button(active));
+        // While in Notes, a dot on the Agents tab flags unread agent replies.
+        let any_unread = !active
+            && self
+                .agent_config
+                .agents
+                .iter()
+                .any(|agent| self.agent_unread(agent.id));
+        let mut agents_label = row![agents_icon, text("Agents").size(12)]
+            .spacing(6)
+            .align_y(iced::Alignment::Center);
+        if any_unread {
+            agents_label = agents_label.push(unread_dot(8.0));
+        }
+        let agents = button(agents_label)
+            .on_press(Message::SetAppView(AppView::Agents))
+            .padding([5, 10])
+            .style(move |_theme, _status| theme::segment_button(active));
         container(row![agents, notes].spacing(3))
             .padding(3)
             .style(|_| theme::panel(SURFACE, Color::TRANSPARENT, 10.0))
@@ -10485,6 +10614,8 @@ fn window_events(
         iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
             Some(Message::SidebarCursorMoved(position.x, position.y))
         }
+        iced::Event::Window(iced::window::Event::Focused) => Some(Message::WindowFocus(true)),
+        iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::WindowFocus(false)),
         iced::Event::Window(iced::window::Event::Resized(size)) => {
             Some(Message::WindowResized(size.width))
         }
@@ -11197,6 +11328,30 @@ mod tests {
         let (body, chips) = split_followups("Answer.\nFollow-ups:   ");
         assert_eq!(body, "Answer.\nFollow-ups:   ");
         assert!(chips.is_empty());
+    }
+
+    #[test]
+    fn latest_reply_ignores_user_turns_tool_calls_and_silent_replies() {
+        let at = |role, content: &str, ts| ChatMessage {
+            role,
+            content: content.into(),
+            at: Some(ts),
+            usage: None,
+        };
+        let messages = vec![
+            at(ChatRole::Assistant, "Here are your emails.", 10),
+            at(ChatRole::User, "thanks", 20),
+            at(ChatRole::Assistant, "[NO_UPDATE]", 30),
+            at(
+                ChatRole::Assistant,
+                r#"{"tool":"list_messages","args":{}}"#,
+                40,
+            ),
+        ];
+        // Only the visible reply at t=10 counts; later turns aren't messages
+        // the user would read.
+        assert_eq!(latest_reply_at(&messages), Some(10));
+        assert_eq!(latest_reply_at(&[]), None);
     }
 
     #[test]

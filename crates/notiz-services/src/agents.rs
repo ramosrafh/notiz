@@ -284,6 +284,10 @@ pub struct AgentConfig {
     /// defaults point at a local Lemonade server.
     #[serde(default)]
     pub dictation: Dictation,
+    /// Per-agent "read until" marker (unix seconds): replies newer than this
+    /// show the agent as unread in the rail.
+    #[serde(default)]
+    pub read_until: std::collections::HashMap<Uuid, i64>,
 }
 
 /// Settings for voice dictation: record the mic, POST the audio to an
@@ -345,6 +349,7 @@ impl AgentConfig {
             plugins: Vec::new(),
             routines: Vec::new(),
             dictation: Dictation::default(),
+            read_until: Default::default(),
         }
     }
 
