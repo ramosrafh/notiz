@@ -24,6 +24,8 @@ pub const CLICKUP_ID: &str = "clickup";
 /// Local plugin: lets an agent read, search and create notes in the vault
 /// ("the brain"). No authentication — it acts on the open vault directly.
 pub const BRAIN_ID: &str = "notiz_brain";
+/// A sandboxed Chromium the agent drives (Docker + CDP); see `computer.rs`.
+pub const COMPUTER_ID: &str = "computer";
 
 /// How a plugin authenticates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,6 +278,48 @@ pub fn builtin() -> Vec<PluginSpec> {
                 ),
             ],
         },
+        PluginSpec {
+            id: COMPUTER_ID.to_owned(),
+            name: "Computer".to_owned(),
+            description: "A private browser the agent drives — you can watch it and take \
+                          control to sign in. Logins persist."
+                .to_owned(),
+            icon: "\u{E0E8}".to_owned(),
+            auth: AuthKind::None,
+            tools: vec![
+                ToolSpec::read(
+                    "browser_open",
+                    "Open a URL in your browser; returns the page text and numbered elements \
+                     [n]. args: url.",
+                ),
+                ToolSpec::read(
+                    "browser_read",
+                    "Read the current page again (fresh [n] refs).",
+                ),
+                ToolSpec::read(
+                    "browser_click",
+                    "Click element [n] from the last page read. args: ref.",
+                ),
+                ToolSpec::read(
+                    "browser_type",
+                    "Type into field [n]. args: ref, text, submit (\"true\" to press Enter).",
+                ),
+                ToolSpec::read(
+                    "browser_key",
+                    "Press a key (Enter, Tab, Escape, ArrowDown…). args: key.",
+                ),
+                ToolSpec::read(
+                    "browser_scroll",
+                    "Scroll the page. args: direction (up/down).",
+                ),
+                ToolSpec::read("browser_back", "Go back to the previous page."),
+                ToolSpec::write(
+                    "browser_submit",
+                    "Click element [n] that commits something irreversible — buy, send, post, \
+                     delete, submit a form (requires approval). args: ref, summary (what it does).",
+                ),
+            ],
+        },
     ]
 }
 
@@ -357,7 +401,7 @@ mod tests {
     #[test]
     fn catalog_has_google_plugins_with_tools_and_oauth() {
         let catalog = builtin();
-        assert_eq!(catalog.len(), 4);
+        assert_eq!(catalog.len(), 5);
         let brain = spec(BRAIN_ID).unwrap();
         assert!(!brain.needs_oauth());
         assert!(matches!(brain.auth, AuthKind::None));

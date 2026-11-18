@@ -13,5 +13,6 @@ iced_selection.workspace = true
 notiz-core = { path = "../notiz-core" }
 notiz-services = { path = "../notiz-services" }
 pulldown-cmark.workspace = true
+futures.workspace = true
 tokio.workspace = true
 uuid.workspace = true

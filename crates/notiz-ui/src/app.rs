@@ -2,7 +2,7 @@ use std::{collections::HashSet, path::Path, time::Duration};
 
 use iced::widget::{
     Space, button, checkbox, column, combo_box, container, markdown, mouse_area, opaque, pick_list,
-    pin, row, scrollable, stack, text, text_editor, text_input, toggler, tooltip,
+    pin, responsive, row, scrollable, stack, text, text_editor, text_input, toggler, tooltip,
 };
 use iced::{
     Background, Border, Color, Element, Fill, Font, Padding, Subscription, Task, Theme, mouse,
@@ -478,6 +478,29 @@ enum Message {
     AgentEditorSelectProvider(ProviderOption),
     AgentEditorToggleMemory(bool),
     AgentEditorToggleDelegate(bool),
+    AgentEditorTogglePrivateComputer(bool),
+    /// Show the agent computer for the open agent (starts it if needed).
+    ComputerOpen,
+    /// Hide the viewer (the browser keeps running).
+    ComputerHide,
+    ComputerStop,
+    ComputerStopped(Result<(), String>),
+    ComputerRetry,
+    ComputerEvent(notiz_services::computer::ViewEvent),
+    ComputerToggleControl,
+    ComputerUrlInput(String),
+    ComputerUrlSubmit,
+    ComputerBack,
+    ComputerReload,
+    /// Cursor moved over the live view, in page pixels.
+    ComputerCursor(f32, f32),
+    ComputerPress,
+    ComputerRelease,
+    ComputerScroll(f32),
+    ComputerText(String),
+    ComputerKey(&'static str),
+    ComputerPaste,
+    ComputerPasted(Option<String>),
     AgentEditorIcon(String),
     AgentEditorColor(String),
     /// Assign the editor's agent to a team (or ungroup when `None`).
@@ -688,6 +711,8 @@ struct Notiz {
     /// turns in pages (WhatsApp-style "Load earlier messages") so a long chat
     /// stays light. Reset whenever the open conversation changes.
     chat_start: usize,
+    /// The agent computer's live viewer (see [`ComputerView`]).
+    computer: ComputerView,
     /// An active microphone capture, while dictation is recording.
     dictation: Option<notiz_services::dictation::Recording>,
     /// True while the recorded audio is being transcribed.
@@ -772,6 +797,51 @@ struct PendingTool {
 /// Internal note telling the model the user hand-edited the draft, carrying
 /// the final fields so any further refinement starts from the user's version.
 const DRAFT_EDITED: &str = "[draft edited by user]";
+
+/// The agent computer's live viewer: which browser profile is shown, its
+/// latest frame and URL, and whether the user has taken control.
+#[derive(Default)]
+struct ComputerView {
+    /// Profile being streamed; `Some` while the viewer is open.
+    profile: Option<String>,
+    /// Bumped to restart the screencast subscription (retry/reconnect).
+    session: u32,
+    frame: Option<iced::widget::image::Handle>,
+    /// Page size of the latest frame (pixels), for mapping clicks.
+    frame_size: (f32, f32),
+    url: String,
+    /// Address-bar text while the user edits it.
+    url_input: String,
+    /// The user drives the browser (clicks/keys are forwarded).
+    control: bool,
+    /// Last cursor position over the view, in page pixels.
+    cursor: (f32, f32),
+    input: Option<tokio::sync::mpsc::UnboundedSender<notiz_services::computer::Input>>,
+    error: Option<String>,
+}
+
+impl ComputerView {
+    fn send(&self, input: notiz_services::computer::Input) {
+        if let Some(tx) = &self.input {
+            let _ = tx.send(input);
+        }
+    }
+}
+
+/// The Computer profile an agent uses: the shared one, or its own.
+fn computer_profile(agent: &Agent) -> String {
+    if agent.private_computer {
+        agent.id.to_string()
+    } else {
+        notiz_services::computer::SHARED_PROFILE.to_owned()
+    }
+}
+
+fn computer_stream(
+    key: &(String, u32),
+) -> impl futures::Stream<Item = notiz_services::computer::ViewEvent> + use<> {
+    notiz_services::computer::screencast(key.0.clone())
+}
 
 fn draft_edit_note(call: &notiz_services::agents::ToolCall) -> String {
     format!(
@@ -1063,6 +1133,8 @@ struct AgentEditor {
     team_id: Option<Uuid>,
     /// Whether this agent may delegate to teammates (orchestrate others).
     can_delegate: bool,
+    /// Private Computer profile instead of the shared one.
+    private_computer: bool,
     models: Vec<String>,
     loading_models: bool,
     error: Option<String>,
@@ -1304,6 +1376,7 @@ impl Notiz {
                 chat_sending: false,
                 chat_at_bottom: true,
                 window_focused: true,
+                computer: ComputerView::default(),
                 dictation: None,
                 transcribing: false,
                 compacting: false,
@@ -3144,6 +3217,133 @@ impl Notiz {
                     editor.dirty = true;
                 }
             }
+            Message::AgentEditorTogglePrivateComputer(enabled) => {
+                if let Some(editor) = self.agent_editor.as_mut() {
+                    editor.private_computer = enabled;
+                    editor.dirty = true;
+                }
+            }
+            Message::ComputerOpen => {
+                let Some(agent) = self.chat_agent.and_then(|id| self.agent_config.agent(id)) else {
+                    return Task::none();
+                };
+                let profile = computer_profile(agent);
+                if self.computer.profile.as_deref() != Some(profile.as_str()) {
+                    self.computer = ComputerView {
+                        profile: Some(profile),
+                        ..ComputerView::default()
+                    };
+                }
+            }
+            Message::ComputerHide => {
+                self.computer.profile = None;
+                self.computer.control = false;
+                self.computer.input = None;
+            }
+            Message::ComputerStop => {
+                let Some(profile) = self.computer.profile.take().or_else(|| {
+                    self.chat_agent
+                        .and_then(|id| self.agent_config.agent(id))
+                        .map(computer_profile)
+                }) else {
+                    return Task::none();
+                };
+                self.computer = ComputerView::default();
+                return Task::perform(
+                    async move { notiz_services::computer::stop(&profile).await },
+                    |result| Message::ComputerStopped(result.map_err(|e| e.to_string())),
+                );
+            }
+            Message::ComputerStopped(result) => {
+                if let Err(error) = result {
+                    self.computer.error = Some(error);
+                }
+            }
+            Message::ComputerRetry => {
+                self.computer.error = None;
+                self.computer.session = self.computer.session.wrapping_add(1);
+            }
+            Message::ComputerEvent(event) => {
+                use notiz_services::computer::ViewEvent;
+                match event {
+                    ViewEvent::Ready(tx) => {
+                        self.computer.input = Some(tx);
+                        self.computer.error = None;
+                    }
+                    ViewEvent::Frame(bytes) => {
+                        if let Some((w, h)) = jpeg_size(&bytes) {
+                            self.computer.frame_size = (w as f32, h as f32);
+                        }
+                        self.computer.frame = Some(iced::widget::image::Handle::from_bytes(bytes));
+                    }
+                    ViewEvent::Url(url) => {
+                        if self.computer.url_input == self.computer.url {
+                            self.computer.url_input = url.clone();
+                        }
+                        self.computer.url = url;
+                    }
+                    ViewEvent::Error(error) => {
+                        self.computer.input = None;
+                        self.computer.error = Some(error);
+                    }
+                }
+            }
+            Message::ComputerToggleControl => {
+                self.computer.control = !self.computer.control;
+            }
+            Message::ComputerUrlInput(value) => self.computer.url_input = value,
+            Message::ComputerUrlSubmit => {
+                let url = notiz_services::computer::normalize_url(&self.computer.url_input);
+                self.computer.url_input = url.clone();
+                self.computer
+                    .send(notiz_services::computer::Input::Navigate(url));
+            }
+            Message::ComputerBack => self.computer.send(notiz_services::computer::Input::Back),
+            Message::ComputerReload => self.computer.send(notiz_services::computer::Input::Reload),
+            Message::ComputerCursor(x, y) => {
+                self.computer.cursor = (x, y);
+                if self.computer.control {
+                    self.computer.send(notiz_services::computer::Input::Move {
+                        x: f64::from(x),
+                        y: f64::from(y),
+                    });
+                }
+            }
+            Message::ComputerPress | Message::ComputerRelease if self.computer.control => {
+                let (x, y) = self.computer.cursor;
+                let (x, y) = (f64::from(x), f64::from(y));
+                self.computer
+                    .send(if matches!(message, Message::ComputerPress) {
+                        notiz_services::computer::Input::Press { x, y }
+                    } else {
+                        notiz_services::computer::Input::Release { x, y }
+                    });
+            }
+            Message::ComputerPress | Message::ComputerRelease => {}
+            Message::ComputerScroll(dy) if self.computer.control => {
+                let (x, y) = self.computer.cursor;
+                self.computer.send(notiz_services::computer::Input::Scroll {
+                    x: f64::from(x),
+                    y: f64::from(y),
+                    dy: f64::from(dy),
+                });
+            }
+            Message::ComputerScroll(_) => {}
+            Message::ComputerText(value) if self.computer.control => {
+                self.computer
+                    .send(notiz_services::computer::Input::Text(value));
+            }
+            Message::ComputerKey(key) if self.computer.control => {
+                self.computer
+                    .send(notiz_services::computer::Input::Key(key));
+            }
+            Message::ComputerText(_) | Message::ComputerKey(_) => {}
+            Message::ComputerPaste => return iced::clipboard::read().map(Message::ComputerPasted),
+            Message::ComputerPasted(Some(value)) if self.computer.control => {
+                self.computer
+                    .send(notiz_services::computer::Input::Text(value));
+            }
+            Message::ComputerPasted(_) => {}
             Message::AgentEditorToggleDelegate(enabled) => {
                 if let Some(editor) = self.agent_editor.as_mut() {
                     editor.can_delegate = enabled;
@@ -3361,6 +3561,7 @@ impl Notiz {
                         enabled_plugins: vec![plugins::BRAIN_ID.to_owned()],
                         team_id: draft.team_id,
                         can_delegate: false,
+                        private_computer: false,
                     };
                     let id = agent.id;
                     self.agent_config.agents.push(agent);
@@ -4236,7 +4437,8 @@ impl Notiz {
 
         // The Brain plugin is local (no account/OAuth): it acts on the vault
         // directly. Read tools run now; writes wait for the user's Approve.
-        if spec.id == plugins::BRAIN_ID {
+        // The Computer is local too (a Docker browser), with the same gate.
+        if spec.id == plugins::BRAIN_ID || spec.id == plugins::COMPUTER_ID {
             let pending = PendingTool {
                 agent_id,
                 plugin_id: spec.id.clone(),
@@ -4506,6 +4708,30 @@ impl Notiz {
             }
             return Task::done(Message::ToolFinished(agent_id, Ok(output)));
         }
+        // The agent computer: a sandboxed browser. Show the live view so the
+        // user can watch (and take control), then run the step.
+        if pending.plugin_id == plugins::COMPUTER_ID {
+            let Some(agent) = self.agent_config.agent(agent_id) else {
+                return Task::none();
+            };
+            let profile = computer_profile(agent);
+            if self.chat_agent == Some(agent_id)
+                && self.computer.profile.as_deref() != Some(profile.as_str())
+            {
+                self.computer = ComputerView {
+                    profile: Some(profile.clone()),
+                    ..ComputerView::default()
+                };
+            }
+            self.chat_sending = true;
+            self.chat_activity = Some(computer_activity(&pending.call));
+            return Task::perform(
+                async move { notiz_services::computer::run_tool(&profile, pending.call).await },
+                move |result| {
+                    Message::ToolFinished(agent_id, result.map_err(|error| error.to_string()))
+                },
+            );
+        }
         // ClickUp authenticates with a stored API key (not OAuth): dispatch by
         // the connected account id, which keys the saved key.
         if pending.plugin_id == plugins::CLICKUP_ID {
@@ -4666,6 +4892,16 @@ impl Notiz {
             let output = notiz_services::brain::run_tool(&self.services, call);
             return Some(Task::done(Message::TeammateToolFinished(Ok(output))));
         }
+        if spec.id == plugins::COMPUTER_ID {
+            let profile = computer_profile(&agent);
+            let call = call.clone();
+            self.chat_sending = true;
+            self.chat_activity = Some(computer_activity(&call));
+            return Some(Task::perform(
+                async move { notiz_services::computer::run_tool(&profile, call).await },
+                |result| Message::TeammateToolFinished(result.map_err(|error| error.to_string())),
+            ));
+        }
 
         // Google reads need a connected account.
         let state = self.agent_config.plugin(&spec.id)?;
@@ -4730,6 +4966,7 @@ impl Notiz {
                 enabled_plugins: agent.enabled_plugins.clone(),
                 team_id: agent.team_id,
                 can_delegate: agent.can_delegate,
+                private_computer: agent.private_computer,
                 models: Vec::new(),
                 loading_models: false,
                 error: None,
@@ -4751,6 +4988,7 @@ impl Notiz {
                 enabled_plugins: vec![plugins::BRAIN_ID.to_owned()],
                 team_id: None,
                 can_delegate: false,
+                private_computer: false,
                 models: Vec::new(),
                 loading_models: false,
                 error: None,
@@ -4809,6 +5047,7 @@ impl Notiz {
                 agent.enabled_plugins = editor.enabled_plugins.clone();
                 agent.team_id = editor.team_id;
                 agent.can_delegate = editor.can_delegate;
+                agent.private_computer = editor.private_computer;
             }
             let _ = self.agent_memory.save_memory(id, &editor.memory);
         } else {
@@ -4824,6 +5063,7 @@ impl Notiz {
                 enabled_plugins: editor.enabled_plugins.clone(),
                 team_id: editor.team_id,
                 can_delegate: editor.can_delegate,
+                private_computer: editor.private_computer,
             };
             let id = agent.id;
             self.agent_config.agents.push(agent);
@@ -5711,6 +5951,7 @@ impl Notiz {
 
         container(column![
             top_bar,
+            self.computer_viewer(),
             scrollable(centered_log)
                 .id(chat_scroll_id())
                 .height(Fill)
@@ -5721,6 +5962,161 @@ impl Notiz {
         .width(Fill)
         .height(Fill)
         .style(|_| theme::panel(BACKGROUND, Color::TRANSPARENT, 0.0))
+        .into()
+    }
+
+    /// The agent computer's live view, docked above the conversation: a slim
+    /// browser chrome (back, reload, address bar, Take control, hide) over the
+    /// streamed page. Empty when the viewer is closed.
+    fn computer_viewer(&self) -> Element<'_, Message> {
+        let view = &self.computer;
+        if view.profile.is_none() {
+            return Space::new().height(0).into();
+        }
+        let chrome_button = |icon: &'static str, label: &'static str, action: Message| {
+            tooltip(
+                button(container(lucide_icon(icon).size(14).color(MUTED)).center(Fill))
+                    .on_press(action)
+                    .width(28)
+                    .height(28)
+                    .padding(0)
+                    .style(theme::ghost_icon_button),
+                container(text(label).size(12).color(TEXT))
+                    .padding([4, 8])
+                    .style(|_| theme::panel(SURFACE_ACTIVE, BORDER, 6.0)),
+                tooltip::Position::Bottom,
+            )
+        };
+        let address = text_input("Search or enter address", &view.url_input)
+            .on_input(Message::ComputerUrlInput)
+            .on_submit(Message::ComputerUrlSubmit)
+            .padding([6, 12])
+            .size(13)
+            .style(theme::pill_input);
+        let control_label = if view.control { "Done" } else { "Take control" };
+        let control = button(
+            row![
+                lucide_icon("\u{E1D7}").size(13).color(if view.control {
+                    BACKGROUND
+                } else {
+                    TEXT
+                }),
+                text(control_label)
+                    .size(13)
+                    .font(UI_FONT_MEDIUM)
+                    .color(if view.control { BACKGROUND } else { TEXT }),
+            ]
+            .spacing(6)
+            .align_y(iced::Alignment::Center),
+        )
+        .on_press(Message::ComputerToggleControl)
+        .padding([6, 12])
+        .style(if view.control {
+            theme::primary_button
+        } else {
+            theme::ghost_button
+        });
+        let chrome = row![
+            chrome_button("\u{E048}", "Back", Message::ComputerBack),
+            chrome_button("\u{E149}", "Reload", Message::ComputerReload),
+            container(address).width(Fill),
+            control,
+            chrome_button("\u{E11B}", "Hide (keeps running)", Message::ComputerHide),
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center);
+
+        let (fw, fh) = if view.frame_size.0 > 0.0 {
+            view.frame_size
+        } else {
+            (
+                notiz_services::computer::VIEWPORT.0 as f32,
+                notiz_services::computer::VIEWPORT.1 as f32,
+            )
+        };
+        let screen: Element<'_, Message> = match (&view.frame, &view.error) {
+            (_, Some(error)) => container(
+                column![
+                    text("The computer isn't reachable").size(14).color(TEXT),
+                    text(error.clone()).size(12).color(DIM),
+                    button(text("Retry").size(13))
+                        .on_press(Message::ComputerRetry)
+                        .padding([6, 14])
+                        .style(theme::ghost_button),
+                ]
+                .spacing(8)
+                .align_x(iced::Alignment::Center),
+            )
+            .center(Fill)
+            .into(),
+            (Some(frame), None) => {
+                // Map the cursor from the letterboxed widget back to page
+                // pixels: `responsive` gives the drawn size, the image is
+                // `Contain`-fitted inside it.
+                let frame = frame.clone();
+                let control = view.control;
+                responsive(move |size| {
+                    let scale = (size.width / fw).min(size.height / fh).max(0.01);
+                    let (dw, dh) = (fw * scale, fh * scale);
+                    let pic = iced::widget::image(frame.clone())
+                        .width(dw)
+                        .height(dh)
+                        .filter_method(iced::widget::image::FilterMethod::Linear);
+                    let area = mouse_area(pic)
+                        .on_move(move |p| Message::ComputerCursor(p.x / scale, p.y / scale))
+                        .on_press(Message::ComputerPress)
+                        .on_release(Message::ComputerRelease)
+                        .on_scroll(|delta| {
+                            Message::ComputerScroll(match delta {
+                                mouse::ScrollDelta::Lines { y, .. } => -y * 100.0,
+                                mouse::ScrollDelta::Pixels { y, .. } => -y,
+                            })
+                        })
+                        .interaction(if control {
+                            mouse::Interaction::Pointer
+                        } else {
+                            mouse::Interaction::Idle
+                        });
+                    container(area).center(Fill).into()
+                })
+                .into()
+            }
+            (None, None) => container(
+                row![
+                    lucide_icon("\u{E097}").size(14).color(MUTED),
+                    text("Starting the computer…").size(13).color(MUTED),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+            )
+            .center(Fill)
+            .into(),
+        };
+        let control = view.control;
+        let screen = container(screen)
+            .width(Fill)
+            .height(Fill)
+            .clip(true)
+            .style(move |_| {
+                theme::panel(Color::BLACK, if control { INDIGO } else { BORDER }, 10.0)
+            });
+        let hint: Element<'_, Message> = if view.control {
+            text("You're in control — clicks and keys go to the browser. Ctrl+V pastes.")
+                .size(12)
+                .color(INDIGO)
+                .into()
+        } else {
+            Space::new().height(0).into()
+        };
+        container(
+            container(column![chrome, screen, hint].spacing(8))
+                .max_width(1100.0)
+                .width(Fill)
+                .height(Fill),
+        )
+        .center_x(Fill)
+        .height(iced::Length::FillPortion(2))
+        .padding(iced::padding::left(24).right(24).bottom(6))
         .into()
     }
 
@@ -6160,6 +6556,7 @@ impl Notiz {
             let title = match pending.call.tool.as_str() {
                 "create_event" => "Create calendar event",
                 "update_event" => "Update calendar event",
+                "browser_submit" => "Confirm on the web",
                 other => other,
             };
             let mut details = column![
@@ -6169,11 +6566,15 @@ impl Notiz {
                 ]
                 .spacing(8)
                 .align_y(iced::Alignment::Center),
-                text(format!("via {}", pending.account_label))
-                    .size(12)
-                    .color(DIM),
             ]
             .spacing(6);
+            if !pending.account_label.is_empty() {
+                details = details.push(
+                    text(format!("via {}", pending.account_label))
+                        .size(12)
+                        .color(DIM),
+                );
+            }
             for (key, value) in &pending.call.args {
                 details = details.push(
                     row![
@@ -6351,11 +6752,35 @@ impl Notiz {
     fn agent_config_panel<'a>(&'a self, editor: &'a AgentEditor) -> Element<'a, Message> {
         // Keep labels and controls readable at the default drawer width.
         let field = |label: &'static str, input: Element<'a, Message>| {
-            column![
-                text(label).size(14).font(UI_FONT_MEDIUM).color(MUTED),
-                input
-            ]
-            .spacing(7)
+            column![text(label).size(13).color(MUTED), input].spacing(6)
+        };
+        // Grok-style sections: a small caps heading over its content, no boxes
+        // around everything — whitespace does the grouping.
+        let section =
+            |title: &'static str, content: Element<'a, Message>| -> Element<'a, Message> {
+                column![
+                    text(title.to_uppercase())
+                        .size(11)
+                        .font(UI_FONT_MEDIUM)
+                        .color(DIM),
+                    content
+                ]
+                .spacing(10)
+                .into()
+            };
+        let card = |content: Element<'a, Message>| -> Element<'a, Message> {
+            container(content)
+                .padding([12, 14])
+                .width(Fill)
+                .style(|_| theme::panel(theme::SURFACE_HOVER, BORDER, 12.0))
+                .into()
+        };
+        let divider = || -> Element<'a, Message> {
+            container(Space::new())
+                .width(Fill)
+                .height(1)
+                .style(|_| theme::panel(BORDER, Color::TRANSPARENT, 0.0))
+                .into()
         };
         let text_field = |value: &str, placeholder: &'static str, map: fn(String) -> AgentField| {
             text_input(placeholder, value)
@@ -6496,53 +6921,70 @@ impl Notiz {
             .height(120.0)
             .style(theme::text_editor);
 
-        let mut body = column![
-            container(identity).padding(iced::padding::top(8).bottom(4)),
-            field(
-                "Name",
-                text_field(&editor.name, "My assistant", AgentField::Name).into()
-            ),
-            field("Source", source),
-            field("Model", model_row.into()),
-            field("Function / role", role_editor.into()),
-            field(
-                "Memory",
+        // A switch row: label + hint on the left, toggler on the right.
+        let switch_row = |label: &'static str,
+                          hint: &'static str,
+                          on: bool,
+                          toggle: fn(bool) -> Message|
+         -> Element<'a, Message> {
+            row![
                 column![
-                    text_field(
-                        &editor.memory,
-                        "Durable facts the agent should remember…",
-                        AgentField::Memory
+                    text(label).size(14).color(TEXT),
+                    text(hint).size(12).color(DIM),
+                ]
+                .spacing(2)
+                .width(Fill),
+                toggler(on).on_toggle(toggle).size(18),
+            ]
+            .spacing(10)
+            .align_y(iced::Alignment::Center)
+            .into()
+        };
+
+        let memory_card = card(
+            column![
+                text_field(
+                    &editor.memory,
+                    "Durable facts the agent should remember…",
+                    AgentField::Memory
+                ),
+                switch_row(
+                    "Remember conversations",
+                    "Kept in the hidden vault",
+                    editor.memory_enabled,
+                    Message::AgentEditorToggleMemory,
+                ),
+                divider(),
+                switch_row(
+                    "Delegate to teammates",
+                    "Can call other agents",
+                    editor.can_delegate,
+                    Message::AgentEditorToggleDelegate,
+                ),
+            ]
+            .spacing(12)
+            .into(),
+        );
+
+        let mut body = column![
+            container(identity).padding(iced::padding::top(4).bottom(6)),
+            section(
+                "Agent",
+                column![
+                    field(
+                        "Name",
+                        text_field(&editor.name, "My assistant", AgentField::Name).into()
                     ),
-                    row![
-                        checkbox(editor.memory_enabled)
-                            .on_toggle(Message::AgentEditorToggleMemory)
-                            .size(16),
-                        text("Remember conversations in the hidden vault")
-                            .size(13)
-                            .color(MUTED),
-                    ]
-                    .spacing(8)
-                    .align_y(iced::Alignment::Center),
+                    field("Source", source),
+                    field("Model", model_row.into()),
                 ]
-                .spacing(6)
-                .into(),
+                .spacing(12)
+                .into()
             ),
-            field(
-                "Delegation",
-                row![
-                    checkbox(editor.can_delegate)
-                        .on_toggle(Message::AgentEditorToggleDelegate)
-                        .size(16),
-                    text("Let this agent delegate to teammates")
-                        .size(13)
-                        .color(MUTED),
-                ]
-                .spacing(8)
-                .align_y(iced::Alignment::Center)
-                .into(),
-            ),
+            section("Instructions", role_editor.into()),
+            section("Memory", memory_card),
         ]
-        .spacing(16);
+        .spacing(22);
 
         // Appearance: face style + accent color, editable per agent.
         let mut faces = row![].spacing(8);
@@ -6618,7 +7060,7 @@ impl Notiz {
         ]
         .spacing(6)
         .align_y(iced::Alignment::Center);
-        let team_field = field("Team", team_row.into());
+        let team_field = section("Team", team_row.into());
 
         // Per-agent plugin access: only plugins that are enabled + connected
         // globally can be granted here. A link jumps to the Plugins settings.
@@ -6673,7 +7115,7 @@ impl Notiz {
             }
             grid.into()
         };
-        let plugins_field = field("Plugins", plugins_body);
+        let plugins_field = section("Plugins", plugins_body);
 
         // Scheduled routines: the agent creates these (with your approval); you
         // can pause or delete them here. Each runs its saved prompt on a timer.
@@ -6681,8 +7123,8 @@ impl Notiz {
             let routines = self.agent_config.routines_for(agent_id);
             let routines_body: Element<'a, Message> = if routines.is_empty() {
                 text("No routines yet — ask this agent to schedule one.")
-                    .size(14)
-                    .color(MUTED)
+                    .size(13)
+                    .color(DIM)
                     .into()
             } else {
                 let mut list = column![].width(Fill);
@@ -6712,18 +7154,121 @@ impl Notiz {
                     .style(|_| theme::panel(theme::SURFACE_HOVER, BORDER, 12.0))
                     .into()
             };
-            field("Routines", routines_body).into()
+            section("Routines", routines_body)
         });
 
+        // The agent's Computer (only when the plugin is granted): status plus
+        // open/stop, and whether it shares logins with the other agents.
+        let computer_section: Option<Element<'a, Message>> = editor
+            .enabled_plugins
+            .iter()
+            .any(|id| id == plugins::COMPUTER_ID)
+            .then(|| {
+                let viewing = editor.id.is_some()
+                    && editor.id == self.chat_agent
+                    && self.computer.profile.is_some();
+                let (dot, status) = if viewing && self.computer.frame.is_some() {
+                    (SUCCESS, "Running")
+                } else if viewing && self.computer.error.is_none() {
+                    (INDIGO, "Starting…")
+                } else {
+                    (DIM, "Idle")
+                };
+                let page = if viewing && !self.computer.url.is_empty() {
+                    self.computer.url.clone()
+                } else {
+                    "Chromium · logins persist".to_owned()
+                };
+                let head = row![
+                    container(
+                        lucide_icon("\u{E0E8}")
+                            .size(16)
+                            .color(plugin_brand(plugins::COMPUTER_ID))
+                    )
+                    .center(32)
+                    .style(|_| theme::panel(
+                        SURFACE_ACTIVE,
+                        Color::TRANSPARENT,
+                        9.0
+                    )),
+                    column![
+                        row![
+                            text("Browser").size(14).color(TEXT),
+                            container(Space::new())
+                                .width(7)
+                                .height(7)
+                                .style(move |_| theme::panel(dot, Color::TRANSPARENT, 4.0)),
+                            text(status).size(12).color(DIM),
+                        ]
+                        .spacing(7)
+                        .align_y(iced::Alignment::Center),
+                        text(page)
+                            .size(12)
+                            .color(DIM)
+                            .wrapping(iced::widget::text::Wrapping::None),
+                    ]
+                    .spacing(2)
+                    .width(Fill)
+                    .clip(true),
+                ]
+                .spacing(10)
+                .align_y(iced::Alignment::Center);
+                let open = if viewing {
+                    button(text("Hide").size(13))
+                        .on_press(Message::ComputerHide)
+                        .padding([6, 14])
+                        .style(theme::ghost_button)
+                } else {
+                    button(text("Open").size(13))
+                        .on_press_maybe(
+                            (editor.id.is_some() && editor.id == self.chat_agent)
+                                .then_some(Message::ComputerOpen),
+                        )
+                        .padding([6, 14])
+                        .style(theme::ghost_button)
+                };
+                let buttons = row![
+                    open,
+                    button(text("Stop").size(13))
+                        .on_press(Message::ComputerStop)
+                        .padding([6, 14])
+                        .style(theme::ghost_button),
+                ]
+                .spacing(8);
+                section(
+                    "Computer",
+                    card(
+                        column![
+                            head,
+                            buttons,
+                            divider(),
+                            switch_row(
+                                "Private browser",
+                                "Own cookies and logins",
+                                editor.private_computer,
+                                Message::AgentEditorTogglePrivateComputer,
+                            ),
+                        ]
+                        .spacing(12)
+                        .into(),
+                    ),
+                )
+            });
+
         // Section order: identity/behaviour first, then memory + routines (the
-        // "brain"), then team, then appearance (faces/color) last.
+        // "brain"), then tools, team, and appearance (faces/color) last.
         if let Some(routines_field) = routines_field {
             body = body.push(routines_field);
         }
         body = body.push(plugins_field);
+        if let Some(computer_section) = computer_section {
+            body = body.push(computer_section);
+        }
         body = body.push(team_field);
-        body = body.push(face_field);
-        body = body.push(color_field);
+        body = body.push(section(
+            "Appearance",
+            column![face_field, color_field].spacing(12).into(),
+        ));
 
         if let Some(error) = &editor.error {
             body = body.push(text(error.clone()).size(13).color(DANGER));
@@ -6732,14 +7277,14 @@ impl Notiz {
         container(
             column![
                 close,
-                scrollable(body)
+                scrollable(container(body).padding(iced::padding::right(10).bottom(8)))
                     .width(Fill)
                     .height(Fill)
                     .style(theme::scrollbar),
                 actions,
             ]
-            .spacing(12)
-            .padding(14),
+            .spacing(10)
+            .padding(iced::padding::top(12).bottom(14).left(18).right(8)),
         )
         .width(INSPECTOR_WIDTH)
         .height(Fill)
@@ -10112,9 +10657,26 @@ impl Notiz {
         } else {
             Subscription::none()
         };
+        // Live view of the agent computer: one screencast per open profile;
+        // bumping `session` restarts it (retry). Keys go to the browser only
+        // while the user has taken control.
+        let computer = match &self.computer.profile {
+            Some(profile) if self.app_view == AppView::Agents => {
+                Subscription::run_with((profile.clone(), self.computer.session), computer_stream)
+                    .map(Message::ComputerEvent)
+            }
+            _ => Subscription::none(),
+        };
+        let computer_keys = if self.computer.control && self.computer.profile.is_some() {
+            iced::event::listen_with(computer_key_events)
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
             autosave,
             animation,
+            computer,
+            computer_keys,
             time::every(Duration::from_secs(3)).map(|_| Message::ExternalTick),
             iced::event::listen_with(window_events),
         ])
@@ -10331,6 +10893,47 @@ fn shimmer_text<'a>(label: &str, anim: u32) -> Element<'a, Message> {
     line.into()
 }
 
+/// The chat's activity line for a Computer step ("Opening example.com…").
+fn computer_activity(call: &notiz_services::agents::ToolCall) -> String {
+    match call.tool.as_str() {
+        "browser_open" => {
+            let url = call.arg("url");
+            let host = url
+                .split("://")
+                .last()
+                .unwrap_or(url)
+                .split('/')
+                .next()
+                .unwrap_or(url);
+            format!("Opening {host}…")
+        }
+        "browser_click" | "browser_submit" => "Clicking…".to_owned(),
+        "browser_type" => "Typing…".to_owned(),
+        "browser_scroll" => "Scrolling…".to_owned(),
+        _ => "Using the computer…".to_owned(),
+    }
+}
+
+/// Pixel size of a baseline/progressive JPEG (reads the SOF marker), used to
+/// map clicks on the scaled live view back to page coordinates.
+fn jpeg_size(bytes: &[u8]) -> Option<(u16, u16)> {
+    let mut i = 2;
+    while i + 9 < bytes.len() {
+        if bytes[i] != 0xFF {
+            return None;
+        }
+        let marker = bytes[i + 1];
+        let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+        if matches!(marker, 0xC0..=0xC3) {
+            let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]);
+            let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]);
+            return Some((w, h));
+        }
+        i += 2 + len;
+    }
+    None
+}
+
 /// Static lucide codepoint for a plugin id, so the icon can be passed to
 /// [`lucide_icon`] without leaking a `String`.
 fn plugin_icon(id: &str) -> &'static str {
@@ -10338,6 +10941,7 @@ fn plugin_icon(id: &str) -> &'static str {
         plugins::GMAIL_ID => "\u{E1A8}",
         plugins::CALENDAR_ID => "\u{E0C9}",
         plugins::BRAIN_ID => "\u{E3C6}",
+        plugins::COMPUTER_ID => "\u{E0E8}",
         _ => "\u{E13D}",
     }
 }
@@ -10348,6 +10952,7 @@ fn plugin_brand(id: &str) -> Color {
         plugins::GMAIL_ID => Color::from_rgb(0.92, 0.26, 0.21), // Gmail red
         plugins::CALENDAR_ID => Color::from_rgb(0.26, 0.52, 0.96), // Google blue
         plugins::CLICKUP_ID => Color::from_rgb(0.54, 0.19, 0.99), // ClickUp purple
+        plugins::COMPUTER_ID => Color::from_rgb(0.30, 0.78, 0.95), // browser cyan
         plugins::BRAIN_ID => INDIGO,
         _ => INDIGO,
     }
@@ -11357,6 +11962,51 @@ fn read_text_attachment(path: &std::path::Path) -> Result<String, String> {
     ))
 }
 
+fn computer_key_events(
+    event: iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    use iced::keyboard::{Key, key::Named};
+    // Keys captured by a focused Notiz widget (e.g. the address bar) stay there.
+    if status == iced::event::Status::Captured {
+        return None;
+    }
+    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        key,
+        modifiers,
+        text,
+        ..
+    }) = event
+    else {
+        return None;
+    };
+    let named = match key.as_ref() {
+        Key::Character("v" | "V") if modifiers.control() => return Some(Message::ComputerPaste),
+        Key::Named(Named::Enter) => "Enter",
+        Key::Named(Named::Tab) => "Tab",
+        Key::Named(Named::Backspace) => "Backspace",
+        Key::Named(Named::Delete) => "Delete",
+        Key::Named(Named::Escape) => "Escape",
+        Key::Named(Named::ArrowUp) => "ArrowUp",
+        Key::Named(Named::ArrowDown) => "ArrowDown",
+        Key::Named(Named::ArrowLeft) => "ArrowLeft",
+        Key::Named(Named::ArrowRight) => "ArrowRight",
+        Key::Named(Named::Home) => "Home",
+        Key::Named(Named::End) => "End",
+        Key::Named(Named::PageUp) => "PageUp",
+        Key::Named(Named::PageDown) => "PageDown",
+        _ => {
+            if modifiers.control() || modifiers.alt() || modifiers.logo() {
+                return None;
+            }
+            let text = text.filter(|t| !t.chars().any(char::is_control))?;
+            return Some(Message::ComputerText(text.to_string()));
+        }
+    };
+    Some(Message::ComputerKey(named))
+}
+
 fn window_events(
     event: iced::Event,
     status: iced::event::Status,
@@ -12201,6 +12851,7 @@ mod tests {
             enabled_plugins: Vec::new(),
             team_id: None,
             can_delegate: false,
+            private_computer: false,
         });
         app.chat_agent = Some(agent);
         app.chat_messages = vec![
@@ -12272,6 +12923,75 @@ mod tests {
             "[tool result]\nId: bbb\nFrom: Fabiano <fabiano@gasmig.com.br>\nSubject: Gasmig\n\nTexto completo",
         ));
         assert!(read_in_exchange(&read, "bbb"));
+    }
+
+    #[test]
+    fn computer_helpers_read_frames_label_steps_and_forward_keys() {
+        // Minimal JPEG header: SOI, APP0 (len 16), SOF0 with 800x1280.
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        jpeg.extend([0; 14]);
+        jpeg.extend([0xFF, 0xC0, 0x00, 0x11, 0x08, 0x03, 0x20, 0x05, 0x00, 0x03]);
+        jpeg.extend([0; 8]);
+        assert_eq!(jpeg_size(&jpeg), Some((1280, 800)));
+        assert_eq!(jpeg_size(b"not a jpeg"), None);
+
+        let call = |tool: &str, url: &str| notiz_services::agents::ToolCall {
+            tool: tool.to_owned(),
+            account: None,
+            args: [("url".to_owned(), url.to_owned())].into(),
+        };
+        assert_eq!(
+            computer_activity(&call(
+                "browser_open",
+                "https://news.ycombinator.com/item?id=1"
+            )),
+            "Opening news.ycombinator.com…"
+        );
+        assert_eq!(computer_activity(&call("browser_type", "")), "Typing…");
+
+        let key = |key, text: Option<&str>| {
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key,
+                modified_key: iced::keyboard::Key::Unidentified,
+                physical_key: iced::keyboard::key::Physical::Unidentified(
+                    iced::keyboard::key::NativeCode::Unidentified,
+                ),
+                location: iced::keyboard::Location::Standard,
+                modifiers: iced::keyboard::Modifiers::empty(),
+                text: text.map(Into::into),
+                repeat: false,
+            })
+        };
+        let window = iced::window::Id::unique();
+        let ignored = iced::event::Status::Ignored;
+        assert!(matches!(
+            computer_key_events(
+                key(iced::keyboard::Key::Character("a".into()), Some("a")),
+                ignored,
+                window
+            ),
+            Some(Message::ComputerText(t)) if t == "a"
+        ));
+        assert!(matches!(
+            computer_key_events(
+                key(
+                    iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter),
+                    Some("\r")
+                ),
+                ignored,
+                window
+            ),
+            Some(Message::ComputerKey("Enter"))
+        ));
+        // Keys typed into a focused Notiz field never leak to the browser.
+        assert!(
+            computer_key_events(
+                key(iced::keyboard::Key::Character("a".into()), Some("a")),
+                iced::event::Status::Captured,
+                window
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -12429,6 +13149,7 @@ mod tests {
             enabled_plugins: Vec::new(),
             team_id: None,
             can_delegate: false,
+            private_computer: false,
         });
         app.chat_agent = Some(agent);
         // A draft email is sitting in the approval card.

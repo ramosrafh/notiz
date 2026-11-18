@@ -1,0 +1,694 @@
+//! The agent's computer: a Chromium in a Docker container, driven over the
+//! Chrome DevTools Protocol (CDP).
+//!
+//! * The browser runs in `chromedp/headless-shell` as the user's own uid, with a
+//!   persistent profile under `~/.local/share/notiz/computer/<profile>` (`0700`),
+//!   so cookies and logins survive restarts. The default profile is shared by
+//!   every agent; an agent may opt into a private one.
+//! * CDP is published on `127.0.0.1` only.
+//! * Agent tools (open, read, click, type, screenshot…) each open a short CDP
+//!   session; [`screencast`] streams live JPEG frames for the "watch / take
+//!   control" view and forwards the user's mouse and keys.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use base64::Engine as _;
+use futures::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+use crate::agents::{AgentError, AgentResult, ToolCall};
+
+/// Container image: Chromium's headless shell (no X, ~375 MB).
+pub const IMAGE: &str = "chromedp/headless-shell:latest";
+/// The shared profile every agent uses unless it asks for its own.
+pub const SHARED_PROFILE: &str = "shared";
+/// Viewport of the agent's browser.
+pub const VIEWPORT: (u32, u32) = (1280, 800);
+
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+fn err(message: impl Into<String>) -> AgentError {
+    AgentError::Config(message.into())
+}
+
+/// Profile name → (container name, host port). Ports are stable per profile.
+fn container_for(profile: &str) -> (String, u16) {
+    let slug: String = profile
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(36)
+        .collect();
+    let hash = profile
+        .bytes()
+        .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
+    let port = if profile == SHARED_PROFILE {
+        19222
+    } else {
+        19223 + (hash % 700) as u16
+    };
+    (format!("notiz-computer-{slug}"), port)
+}
+
+fn profile_dir(profile: &str) -> AgentResult<PathBuf> {
+    let base = std::env::var_os("NOTIZ_COMPUTER_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            directories::ProjectDirs::from("", "", "notiz")
+                .map(|dirs| dirs.data_dir().join("computer"))
+        })
+        .ok_or(AgentError::ConfigDirectory)?;
+    let dir = base.join(profile);
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
+}
+
+async fn docker(args: &[&str]) -> AgentResult<String> {
+    let output = tokio::process::Command::new("docker")
+        .args(args)
+        .output()
+        .await
+        .map_err(|e| err(format!("Docker is not available: {e}")))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    } else {
+        Err(err(format!(
+            "docker {}: {}",
+            args.first().unwrap_or(&""),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+}
+
+/// Whether the computer for `profile` is running.
+pub async fn is_running(profile: &str) -> bool {
+    let (name, _) = container_for(profile);
+    docker(&["inspect", "-f", "{{.State.Running}}", &name])
+        .await
+        .is_ok_and(|out| out == "true")
+}
+
+/// Starts (or reuses) the computer for `profile` and returns its CDP port.
+pub async fn ensure_running(profile: &str) -> AgentResult<u16> {
+    let (name, port) = container_for(profile);
+    if !is_running(profile).await {
+        let _ = docker(&["rm", "-f", &name]).await;
+        let dir = profile_dir(profile)?;
+        // Chromium refuses to start while a stale lock from a killed run exists.
+        for lock in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+            let _ = std::fs::remove_file(dir.join(lock));
+        }
+        let uid = docker_uid();
+        let publish = format!("127.0.0.1:{port}:9222");
+        let volume = format!("{}:/profile", dir.display());
+        let window = format!("--window-size={},{}", VIEWPORT.0, VIEWPORT.1);
+        docker(&[
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            &name,
+            "--user",
+            &uid,
+            "-e",
+            "HOME=/tmp",
+            "--shm-size=512m",
+            "-p",
+            &publish,
+            "-v",
+            &volume,
+            IMAGE,
+            "--user-data-dir=/profile",
+            "--password-store=basic",
+            "--restore-last-session",
+            "--lang=pt-BR",
+            &window,
+        ])
+        .await?;
+    }
+    // Wait for CDP to answer.
+    for _ in 0..40 {
+        if http_json(port, "/json/version", "GET").await.is_ok() {
+            return Ok(port);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Err(err("the computer did not start in time"))
+}
+
+/// Stops the computer for `profile` (the profile, and its logins, stay).
+pub async fn stop(profile: &str) -> AgentResult<()> {
+    let (name, _) = container_for(profile);
+    docker(&["stop", "-t", "3", &name]).await.map(|_| ())
+}
+
+fn docker_uid() -> String {
+    // `/proc/self` is owned by the running process's uid/gid on Linux.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata("/proc/self") {
+            return format!("{}:{}", meta.uid(), meta.gid());
+        }
+    }
+    "1000:1000".to_owned()
+}
+
+async fn http_json(port: u16, path: &str, method: &str) -> AgentResult<Value> {
+    let client = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:{port}{path}");
+    let request = if method == "PUT" {
+        client.put(url)
+    } else {
+        client.get(url)
+    };
+    request
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        .map_err(|e| AgentError::Http(e.to_string()))?
+        .json::<Value>()
+        .await
+        .map_err(|_| AgentError::MalformedResponse)
+}
+
+/// The page target agents and the viewer share (created when missing).
+async fn page_ws_url(port: u16) -> AgentResult<String> {
+    let targets = http_json(port, "/json/list", "GET").await?;
+    let page = targets.as_array().and_then(|list| {
+        list.iter()
+            .find(|t| t["type"] == "page")
+            .and_then(|t| t["webSocketDebuggerUrl"].as_str().map(str::to_owned))
+    });
+    if let Some(url) = page {
+        return Ok(url);
+    }
+    let created = http_json(port, "/json/new?about:blank", "PUT").await?;
+    created["webSocketDebuggerUrl"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or(AgentError::MalformedResponse)
+}
+
+/// A short CDP session on the shared page.
+struct Session {
+    ws: Ws,
+    next: u64,
+}
+
+impl Session {
+    async fn open(profile: &str) -> AgentResult<Self> {
+        let port = ensure_running(profile).await?;
+        let url = page_ws_url(port).await?;
+        let (ws, _) = tokio_tungstenite::connect_async(url)
+            .await
+            .map_err(|e| AgentError::Http(e.to_string()))?;
+        Ok(Self { ws, next: 1 })
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> AgentResult<Value> {
+        let id = self.next;
+        self.next += 1;
+        let request = json!({ "id": id, "method": method, "params": params });
+        self.ws
+            .send(WsMessage::text(request.to_string()))
+            .await
+            .map_err(|e| AgentError::Http(e.to_string()))?;
+        let wait = async {
+            while let Some(frame) = self.ws.next().await {
+                let frame = frame.map_err(|e| AgentError::Http(e.to_string()))?;
+                let WsMessage::Text(raw) = frame else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                if value["id"].as_u64() == Some(id) {
+                    if let Some(error) = value.get("error") {
+                        return Err(err(format!("{method}: {}", error["message"])));
+                    }
+                    return Ok(value["result"].clone());
+                }
+            }
+            Err(err("the computer closed the connection"))
+        };
+        tokio::time::timeout(Duration::from_secs(30), wait)
+            .await
+            .map_err(|_| err(format!("{method} timed out")))?
+    }
+
+    async fn eval(&mut self, expression: &str) -> AgentResult<Value> {
+        let result = self
+            .call(
+                "Runtime.evaluate",
+                json!({ "expression": expression, "returnByValue": true, "awaitPromise": true }),
+            )
+            .await?;
+        if let Some(details) = result.get("exceptionDetails") {
+            return Err(err(format!("page script failed: {}", details["text"])));
+        }
+        Ok(result["result"]["value"].clone())
+    }
+
+    /// Waits until the document finished loading (bounded).
+    async fn settle(&mut self) {
+        for _ in 0..40 {
+            if let Ok(state) = self.eval("document.readyState").await
+                && state == "complete"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+}
+
+/// Page snapshot the model reads: title, URL, visible text and numbered
+/// interactive elements (`[n]`) to click or type into.
+const SNAPSHOT_JS: &str = r#"(() => {
+  const sel = 'a[href],button,input,textarea,select,[role=button],[role=link],[role=tab],[role=menuitem],[contenteditable=true],summary';
+  const visible = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
+    return r.width > 1 && r.height > 1 && s.visibility !== 'hidden' && s.display !== 'none'; };
+  document.querySelectorAll('[data-notiz-ref]').forEach(el => el.removeAttribute('data-notiz-ref'));
+  const items = []; let n = 0;
+  for (const el of document.querySelectorAll(sel)) {
+    if (!visible(el) || n >= 150) continue;
+    n += 1; el.setAttribute('data-notiz-ref', n);
+    const tag = el.tagName.toLowerCase();
+    const kind = tag === 'a' ? 'link' : tag === 'input' ? 'input:' + (el.type || 'text') : tag;
+    const label = (el.innerText || el.value || el.placeholder || el.getAttribute('aria-label') || el.title || el.name || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+    items.push(`[${n}] ${kind} ${label}`);
+  }
+  const text = (document.body ? document.body.innerText : '').replace(/\n{3,}/g, '\n\n').slice(0, 6000);
+  return `Title: ${document.title}\nURL: ${location.href}\n\n${text}\n\nInteractive elements:\n${items.join('\n')}`;
+})()"#;
+
+/// Runs one Computer tool call.
+pub async fn run_tool(profile: &str, call: ToolCall) -> AgentResult<String> {
+    let mut session = Session::open(profile).await?;
+    match call.tool.as_str() {
+        "browser_open" => {
+            let mut url = call.arg("url").trim().to_owned();
+            if url.is_empty() {
+                return Err(err("browser_open needs a url"));
+            }
+            if !url.contains("://") {
+                url = format!("https://{url}");
+            }
+            session.call("Page.navigate", json!({ "url": url })).await?;
+            session.settle().await;
+            snapshot(&mut session).await
+        }
+        "browser_read" => snapshot(&mut session).await,
+        "browser_click" | "browser_submit" => {
+            let target = element(call.arg("ref"))?;
+            let clicked = session
+                .eval(&format!(
+                    "(() => {{ const el = {target}; if (!el) return false; el.scrollIntoView({{block:'center'}}); el.click(); return true; }})()"
+                ))
+                .await?;
+            if clicked != Value::Bool(true) {
+                return Err(err("element not found; call browser_read for fresh refs"));
+            }
+            session.settle().await;
+            snapshot(&mut session).await
+        }
+        "browser_type" => {
+            let target = element(call.arg("ref"))?;
+            let focused = session
+                .eval(&format!(
+                    "(() => {{ const el = {target}; if (!el) return false; el.focus(); if ('value' in el) el.value = ''; return true; }})()"
+                ))
+                .await?;
+            if focused != Value::Bool(true) {
+                return Err(err("element not found; call browser_read for fresh refs"));
+            }
+            session
+                .call("Input.insertText", json!({ "text": call.arg("text") }))
+                .await?;
+            if call.arg("submit") == "true" {
+                key_press(&mut session, "Enter").await?;
+                session.settle().await;
+            }
+            snapshot(&mut session).await
+        }
+        "browser_key" => {
+            key_press(&mut session, call.arg("key")).await?;
+            session.settle().await;
+            snapshot(&mut session).await
+        }
+        "browser_scroll" => {
+            let down = call.arg("direction") != "up";
+            session
+                .eval(&format!(
+                    "window.scrollBy(0, {} * window.innerHeight * 0.8)",
+                    if down { 1 } else { -1 }
+                ))
+                .await?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            snapshot(&mut session).await
+        }
+        "browser_back" => {
+            session.eval("history.back()").await?;
+            session.settle().await;
+            snapshot(&mut session).await
+        }
+        other => Err(err(format!("unknown tool: {other}"))),
+    }
+}
+
+fn element(reference: &str) -> AgentResult<String> {
+    let n: u32 = reference
+        .trim()
+        .trim_matches(['[', ']'])
+        .parse()
+        .map_err(|_| err("ref must be the number shown as [n] by browser_read"))?;
+    Ok(format!(
+        "document.querySelector('[data-notiz-ref=\"{n}\"]')"
+    ))
+}
+
+async fn snapshot(session: &mut Session) -> AgentResult<String> {
+    let value = session.eval(SNAPSHOT_JS).await?;
+    Ok(value.as_str().unwrap_or_default().to_owned())
+}
+
+/// Takes a JPEG screenshot of the page (bytes), for the chat preview.
+pub async fn screenshot(profile: &str) -> AgentResult<Vec<u8>> {
+    let mut session = Session::open(profile).await?;
+    let shot = session
+        .call(
+            "Page.captureScreenshot",
+            json!({ "format": "jpeg", "quality": 70 }),
+        )
+        .await?;
+    decode(shot["data"].as_str().unwrap_or_default())
+}
+
+/// The page's current URL and title, for the viewer's address bar.
+pub async fn location(profile: &str) -> AgentResult<(String, String)> {
+    let mut session = Session::open(profile).await?;
+    let value = session
+        .eval("JSON.stringify([location.href, document.title])")
+        .await?;
+    let pair: (String, String) =
+        serde_json::from_str(value.as_str().unwrap_or("[\"\",\"\"]")).unwrap_or_default();
+    Ok(pair)
+}
+
+/// Navigates the shared page (from the viewer's address bar).
+pub async fn navigate(profile: &str, url: &str) -> AgentResult<()> {
+    let url = normalize_url(url);
+    let mut session = Session::open(profile).await?;
+    session.call("Page.navigate", json!({ "url": url })).await?;
+    Ok(())
+}
+
+fn decode(data: &str) -> AgentResult<Vec<u8>> {
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|_| AgentError::MalformedResponse)
+}
+
+async fn key_press(session: &mut Session, key: &str) -> AgentResult<()> {
+    let (key, code, vk) = key_codes(key);
+    for kind in ["keyDown", "keyUp"] {
+        let mut params = json!({
+            "type": kind, "key": key, "code": code, "windowsVirtualKeyCode": vk,
+        });
+        if kind == "keyDown" && key == "Enter" {
+            params["text"] = json!("\r");
+        }
+        session.call("Input.dispatchKeyEvent", params).await?;
+    }
+    Ok(())
+}
+
+/// Named keys the agent and the viewer forward (key, code, virtual key code).
+pub fn key_codes(key: &str) -> (&'static str, &'static str, u32) {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "enter" | "return" => ("Enter", "Enter", 13),
+        "tab" => ("Tab", "Tab", 9),
+        "escape" | "esc" => ("Escape", "Escape", 27),
+        "backspace" => ("Backspace", "Backspace", 8),
+        "delete" => ("Delete", "Delete", 46),
+        "arrowup" | "up" => ("ArrowUp", "ArrowUp", 38),
+        "arrowdown" | "down" => ("ArrowDown", "ArrowDown", 40),
+        "arrowleft" | "left" => ("ArrowLeft", "ArrowLeft", 37),
+        "arrowright" | "right" => ("ArrowRight", "ArrowRight", 39),
+        "home" => ("Home", "Home", 36),
+        "end" => ("End", "End", 35),
+        "pageup" => ("PageUp", "PageUp", 33),
+        "pagedown" => ("PageDown", "PageDown", 34),
+        _ => ("Enter", "Enter", 13),
+    }
+}
+
+/// A user input forwarded from the live viewer (coordinates in page pixels).
+#[derive(Debug, Clone)]
+pub enum Input {
+    Move { x: f64, y: f64 },
+    Press { x: f64, y: f64 },
+    Release { x: f64, y: f64 },
+    Scroll { x: f64, y: f64, dy: f64 },
+    Text(String),
+    Key(&'static str),
+    Navigate(String),
+    Back,
+    Reload,
+}
+
+/// Events the live viewer receives.
+#[derive(Debug, Clone)]
+pub enum ViewEvent {
+    /// The input sender for this stream (sent once, first).
+    Ready(tokio::sync::mpsc::UnboundedSender<Input>),
+    /// A JPEG frame of the page.
+    Frame(Vec<u8>),
+    /// URL changed (after a navigation).
+    Url(String),
+    Error(String),
+}
+
+/// Streams the page live (CDP screencast) and applies the user's input.
+/// Ends when the receiver is dropped or the browser goes away.
+pub fn screencast(profile: String) -> impl futures::Stream<Item = ViewEvent> {
+    iced_stream(move |mut out| async move {
+        let mut session = match Session::open(&profile).await {
+            Ok(session) => session,
+            Err(error) => {
+                let _ = out.send(ViewEvent::Error(error.to_string())).await;
+                return;
+            }
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Input>();
+        if out.send(ViewEvent::Ready(tx)).await.is_err() {
+            return;
+        }
+        let start = json!({
+            "format": "jpeg", "quality": 72,
+            "maxWidth": VIEWPORT.0, "maxHeight": VIEWPORT.1, "everyNthFrame": 1,
+        });
+        let _ = session.call("Page.enable", json!({})).await;
+        if let Err(error) = session.call("Page.startScreencast", start).await {
+            let _ = out.send(ViewEvent::Error(error.to_string())).await;
+            return;
+        }
+        let mut next = 10_000u64;
+        loop {
+            tokio::select! {
+                frame = session.ws.next() => {
+                    let Some(Ok(WsMessage::Text(raw))) = frame else { break };
+                    let Ok(value) = serde_json::from_str::<Value>(&raw) else { continue };
+                    match value["method"].as_str() {
+                        Some("Page.screencastFrame") => {
+                            let params = &value["params"];
+                            next += 1;
+                            let ack = json!({ "id": next, "method": "Page.screencastFrameAck",
+                                "params": { "sessionId": params["sessionId"] } });
+                            let _ = session.ws.send(WsMessage::text(ack.to_string())).await;
+                            if let Ok(bytes) = decode(params["data"].as_str().unwrap_or_default())
+                                && out.send(ViewEvent::Frame(bytes)).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Some("Page.frameNavigated") => {
+                            let frame = &value["params"]["frame"];
+                            if frame.get("parentId").is_none()
+                                && let Some(url) = frame["url"].as_str()
+                            {
+                                let _ = out.send(ViewEvent::Url(url.to_owned())).await;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                input = rx.recv() => {
+                    let Some(input) = input else { break };
+                    for (method, params) in input_commands(input) {
+                        next += 1;
+                        let request = json!({ "id": next, "method": method, "params": params });
+                        if session.ws.send(WsMessage::text(request.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// CDP commands for one viewer input (fire-and-forget).
+fn input_commands(input: Input) -> Vec<(&'static str, Value)> {
+    let mouse = |kind: &str, x: f64, y: f64, buttons: u8, clicks: u8| {
+        json!({ "type": kind, "x": x, "y": y, "button": if kind == "mouseMoved" && buttons == 0 { "none" } else { "left" },
+                "buttons": buttons, "clickCount": clicks })
+    };
+    match input {
+        Input::Move { x, y } => vec![("Input.dispatchMouseEvent", mouse("mouseMoved", x, y, 0, 0))],
+        Input::Press { x, y } => vec![(
+            "Input.dispatchMouseEvent",
+            mouse("mousePressed", x, y, 1, 1),
+        )],
+        Input::Release { x, y } => {
+            vec![(
+                "Input.dispatchMouseEvent",
+                mouse("mouseReleased", x, y, 0, 1),
+            )]
+        }
+        Input::Scroll { x, y, dy } => vec![(
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": 0, "deltaY": dy }),
+        )],
+        Input::Text(text) => vec![("Input.insertText", json!({ "text": text }))],
+        Input::Key(key) => {
+            let (key, code, vk) = key_codes(key);
+            let mut down =
+                json!({ "type": "keyDown", "key": key, "code": code, "windowsVirtualKeyCode": vk });
+            if key == "Enter" {
+                down["text"] = json!("\r");
+            }
+            vec![
+                ("Input.dispatchKeyEvent", down),
+                (
+                    "Input.dispatchKeyEvent",
+                    json!({ "type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": vk }),
+                ),
+            ]
+        }
+        Input::Navigate(url) => vec![("Page.navigate", json!({ "url": url }))],
+        Input::Back => vec![(
+            "Runtime.evaluate",
+            json!({ "expression": "history.back()" }),
+        )],
+        Input::Reload => vec![("Page.reload", json!({}))],
+    }
+}
+
+/// Normalizes what the user typed in the viewer's address bar.
+pub fn normalize_url(input: &str) -> String {
+    let input = input.trim();
+    if input.contains("://") {
+        input.to_owned()
+    } else if input.contains('.') && !input.contains(' ') {
+        format!("https://{input}")
+    } else {
+        format!("https://duckduckgo.com/?q={}", input.replace(' ', "+"))
+    }
+}
+
+/// A tiny channel-backed stream (avoids depending on iced here). The worker is
+/// spawned on first poll so it starts inside the executor's tokio runtime.
+fn iced_stream<F, Fut>(f: F) -> impl futures::Stream<Item = ViewEvent>
+where
+    F: FnOnce(futures::channel::mpsc::Sender<ViewEvent>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    futures::stream::once(async move {
+        let (tx, rx) = futures::channel::mpsc::channel(4);
+        tokio::spawn(f(tx));
+        rx
+    })
+    .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profiles_map_to_stable_local_containers() {
+        let (name, port) = container_for(SHARED_PROFILE);
+        assert_eq!((name.as_str(), port), ("notiz-computer-shared", 19222));
+        let (a, pa) = container_for("6c1f0e1a-agent");
+        assert_eq!(container_for("6c1f0e1a-agent"), (a.clone(), pa));
+        assert!(a.starts_with("notiz-computer-") && pa > 19222 && pa < 19923);
+    }
+
+    #[test]
+    fn refs_and_urls_are_normalized() {
+        assert!(element("[12]").unwrap().contains("\"12\""));
+        assert!(element("abc").is_err());
+        assert_eq!(normalize_url("example.com"), "https://example.com");
+        assert_eq!(normalize_url("http://x.io/a"), "http://x.io/a");
+        assert!(normalize_url("rust iced").starts_with("https://duckduckgo.com/?q=rust+iced"));
+        assert_eq!(key_codes("Enter").2, 13);
+    }
+
+    #[test]
+    fn viewer_inputs_become_cdp_commands() {
+        let press = input_commands(Input::Press { x: 10.0, y: 20.0 });
+        assert_eq!(press[0].0, "Input.dispatchMouseEvent");
+        assert_eq!(press[0].1["type"], "mousePressed");
+        assert_eq!(input_commands(Input::Key("enter")).len(), 2);
+    }
+
+    /// Needs Docker + the image: `NOTIZ_COMPUTER_DIR=/tmp/nc cargo test -p
+    /// notiz-services computer::tests::live -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_open_read_and_stop() {
+        let profile = "itest";
+        let page = run_tool(
+            profile,
+            ToolCall {
+                tool: "browser_open".to_owned(),
+                account: None,
+                args: [("url".to_owned(), "example.com".to_owned())].into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(page.contains("Example Domain"), "{page}");
+        assert!(page.contains("[1] link"), "{page}");
+        assert!(!screenshot(profile).await.unwrap().is_empty());
+        // The live view streams frames and accepts input.
+        let mut view = Box::pin(screencast(profile.to_owned()));
+        let Some(ViewEvent::Ready(tx)) = view.next().await else {
+            panic!("no ready event");
+        };
+        tx.send(Input::Reload).unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = view.next().await {
+                if let ViewEvent::Frame(bytes) = event {
+                    return bytes;
+                }
+            }
+            Vec::new()
+        })
+        .await
+        .unwrap();
+        assert_eq!(&frame[..2], &[0xFF, 0xD8]);
+        drop(view);
+        stop(profile).await.unwrap();
+    }
+}

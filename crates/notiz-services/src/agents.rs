@@ -129,6 +129,10 @@ pub struct Agent {
     /// agent only orchestrates others when you explicitly allow it.
     #[serde(default)]
     pub can_delegate: bool,
+    /// Use a private Computer profile (own cookies/logins) instead of the
+    /// shared one every agent sees.
+    #[serde(default)]
+    pub private_computer: bool,
 }
 
 /// A named group of agents, with one optional lead that can delegate to the
@@ -339,6 +343,7 @@ impl AgentConfig {
             enabled_plugins: Vec::new(),
             team_id: None,
             can_delegate: false,
+            private_computer: false,
         };
         Self {
             selected_agent: Some(agent.id),
@@ -1441,6 +1446,17 @@ pub fn tools_prompt(
              subject, and body, not a draft in prose. The UI \
              shows an editable preview; nothing is sent until the user clicks Send. Do not claim \
              that the email was sent until a tool result confirms it.\n",
+        );
+    }
+    if tools.iter().any(|tool| tool.name == "browser_open") {
+        prompt.push_str(
+            "You have a real web browser (the user's Computer; they can watch it live). Pages \
+             come back as text plus numbered interactive elements [n]; act on them with \
+             browser_click/browser_type using that number, and call browser_read again after \
+             the page changes. It keeps the user's logins. If a page asks you to sign in, solve \
+             a captcha or enter a code, stop and ask the user to take control and do it — never \
+             ask for their password. Use browser_submit (approval) for any click that buys, \
+             sends, posts, deletes or submits.\n",
         );
     }
     // Scheduling is always available: the app runs the saved prompt on an
