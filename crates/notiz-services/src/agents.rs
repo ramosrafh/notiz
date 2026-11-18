@@ -1487,7 +1487,11 @@ pub fn tools_prompt(
              from:xverum) and read the first result; do NOT put dates like 8/11 or words \
              translated from the user's language into the query (emails are often in English); \
              use after:YYYY/MM/DD before:YYYY/MM/DD for dates, to:me for mail addressed to the \
-             user. read_email{id}, send_email{to,subject,body}, list_events{max,days_back} \
+             user. search_email only returns short previews cut mid-sentence: before you \
+             summarize, quote, or answer about what an email says, call read_email{id} with the \
+             id from the results (one call per email that matters) — never answer from a \
+             preview or say the full text is unavailable. send_email{to,subject,body}, \
+             list_events{max,days_back} \
              (days_back looks that many days into the past, default 7, for finished meetings), \
              read_notes{doc_id} (reads a meeting's attached notes doc; use the doc_id shown \
              by list_events), create_event{summary,start,end} (RFC3339 times). \

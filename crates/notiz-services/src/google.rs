@@ -185,6 +185,13 @@ pub async fn search_email(
             message.snippet.trim(),
         ));
     }
+    if !out.is_empty() {
+        // The model tends to answer from these teasers; remind it in-band.
+        out.push_str(
+            "\n(Previews only, cut mid-sentence. Call read_email{id} to read an email in full \
+             before summarizing or quoting it.)\n",
+        );
+    }
     Ok(out)
 }
 
