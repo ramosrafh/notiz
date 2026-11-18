@@ -3959,12 +3959,19 @@ impl Notiz {
         // whether this completion still belongs to a scheduled run.
         let routine_run = self.is_routine_run();
         if routine_run {
+            let title = routine_title(&self.chat_messages).unwrap_or_default();
             messages.push(ChatMessage::now(
                 ChatRole::System,
-                "This is an automated routine. If there are no new relevant findings or actions, \
-                 reply with exactly [NO_UPDATE] and do not call notify. Never send an empty note, \
-                 a placeholder, or a message saying there is nothing new. If a tool fails, \
-                 report the failure honestly; do not treat it as an empty result.",
+                format!(
+                    "This is one scheduled run of your routine \"{title}\": do the work now with \
+                     your tools, and do not schedule it again. You see only the chat's latest \
+                     messages and this routine's earlier results. When an earlier result already \
+                     reported something, say only what changed rather than repeating it. If there \
+                     are no new relevant findings or actions, reply with exactly [NO_UPDATE] and \
+                     do not call notify. Never send an empty note, a placeholder, or a message \
+                     saying there is nothing new. If a tool fails, report the failure honestly; \
+                     do not treat it as an empty result."
+                ),
             ));
         } else {
             // Interactive turn: invite (don't require) up to three short follow-up
@@ -3981,7 +3988,12 @@ impl Notiz {
                  exists. Never mention this mechanism in your prose.",
             ));
         }
-        messages.extend(build_context(&self.chat_messages, &messages));
+        if routine_run {
+            let context = routine_context(&self.chat_messages);
+            messages.extend(context_window(&context, &messages));
+        } else {
+            messages.extend(build_context(&self.chat_messages, &messages));
+        }
         let model = agent.model.clone();
         // Reset any previous streaming state before a new reply begins.
         self.streaming = None;
@@ -10702,6 +10714,97 @@ fn build_context(history: &[ChatMessage], prefix: &[ChatMessage]) -> Vec<ChatMes
     out
 }
 
+/// Recent typed chat turns a routine run sees (like Rakazo's routines).
+const ROUTINE_RECENT_MESSAGES: usize = 10;
+/// Earlier results of the same routine a run sees, to report only changes.
+const ROUTINE_EARLIER_RESULTS: usize = 2;
+
+/// Title of the routine whose run is the latest one in `history`.
+fn routine_title(history: &[ChatMessage]) -> Option<String> {
+    let marker = history
+        .iter()
+        .rev()
+        .find(|m| m.role == ChatRole::User && m.content.starts_with("[routine:"))?;
+    let first = marker.content.lines().next()?;
+    Some(
+        first["[routine:".len()..]
+            .trim_end_matches(']')
+            .trim()
+            .to_owned(),
+    )
+}
+
+/// The lean context of a scheduled run: the latest chat turns (no routine
+/// runs, no summary), this routine's last few real results, then the current
+/// run itself. Old runs — and old tool failures the model could imitate —
+/// stay out, and each run costs a fraction of the full history.
+fn routine_context(history: &[ChatMessage]) -> Vec<ChatMessage> {
+    let Some(start) = history
+        .iter()
+        .rposition(|m| m.role == ChatRole::User && m.content.starts_with("[routine:"))
+    else {
+        return build_context(history, &[]);
+    };
+    let header = |m: &ChatMessage| m.content.lines().next().unwrap_or("").to_owned();
+    let current = header(&history[start]);
+
+    // Split the past into chat turns and routine runs (a run lasts until the
+    // next message the user typed).
+    let mut chat: Vec<usize> = Vec::new();
+    let mut runs: Vec<(usize, Option<usize>)> = Vec::new(); // (marker, final reply)
+    let mut in_run = false;
+    for (index, message) in history[..start].iter().enumerate() {
+        let typed = message.role == ChatRole::User && !is_internal_message(message);
+        if message.role == ChatRole::User && message.content.starts_with("[routine:") {
+            in_run = true;
+            runs.push((index, None));
+        } else if typed {
+            in_run = false;
+            chat.push(index);
+        } else if message.role == ChatRole::Assistant && !is_internal_message(message) {
+            if in_run {
+                if let Some(run) = runs.last_mut() {
+                    run.1 = Some(index);
+                }
+            } else {
+                chat.push(index);
+            }
+        }
+    }
+
+    let mut picked: Vec<usize> = chat
+        .iter()
+        .rev()
+        .take(ROUTINE_RECENT_MESSAGES)
+        .copied()
+        .collect();
+    // Earlier results of this routine: skip silent runs and failure claims
+    // (the model copies those instead of calling its tools).
+    let earlier = runs
+        .iter()
+        .rev()
+        .filter(|(marker, _)| header(&history[*marker]) == current)
+        .filter_map(|(marker, reply)| reply.map(|reply| (*marker, reply)))
+        .filter(|(_, reply)| {
+            let content = &history[*reply].content;
+            !is_silent_reply(content) && !claims_tools_unavailable(content)
+        })
+        .take(ROUTINE_EARLIER_RESULTS);
+    for (marker, reply) in earlier {
+        picked.push(marker);
+        picked.push(reply);
+    }
+    picked.sort_unstable();
+    picked.dedup();
+
+    picked
+        .into_iter()
+        .map(|index| history[index].clone())
+        .chain(history[start..].iter().cloned())
+        .filter(|m| !is_sent_email(m) && !is_summary(m))
+        .collect()
+}
+
 /// Marker for a persisted "Sent email" card (a System turn, UI only).
 const SENT_EMAIL_MARKER: &str = "[sent email]";
 
@@ -12169,6 +12272,52 @@ mod tests {
             "[tool result]\nId: bbb\nFrom: Fabiano <fabiano@gasmig.com.br>\nSubject: Gasmig\n\nTexto completo",
         ));
         assert!(read_in_exchange(&read, "bbb"));
+    }
+
+    #[test]
+    fn routine_runs_see_recent_chat_and_only_good_earlier_results() {
+        let msg = |role, content: &str| ChatMessage {
+            role,
+            content: content.to_owned(),
+            at: None,
+            usage: None,
+        };
+        let mut history = vec![msg(ChatRole::User, "oldest typed turn")];
+        for i in 0..12 {
+            history.push(msg(ChatRole::User, &format!("chat {i}")));
+            history.push(msg(ChatRole::Assistant, &format!("reply {i}")));
+        }
+        let run = |reply: &str| {
+            vec![
+                msg(ChatRole::User, "[routine: Mail]\nCheck mail."),
+                msg(ChatRole::Assistant, r#"{"tool":"search_email","args":{}}"#),
+                msg(ChatRole::User, "[tool result]\n1. id=x"),
+                msg(ChatRole::Assistant, reply),
+            ]
+        };
+        history.extend(run("good result A"));
+        history.extend(run("Não foi possível: a ferramenta não está disponível."));
+        history.extend(vec![
+            msg(ChatRole::User, "[routine: Other]\nX"),
+            msg(ChatRole::Assistant, "other routine result"),
+        ]);
+        history.extend(run("good result B"));
+        history.extend(run("good result C"));
+        history.push(msg(ChatRole::User, "[routine: Mail]\nCheck mail."));
+
+        assert_eq!(routine_title(&history).as_deref(), Some("Mail"));
+        let context = routine_context(&history);
+        let texts: Vec<&str> = context.iter().map(|m| m.content.as_str()).collect();
+        // The 10 latest chat turns only.
+        assert!(texts.contains(&"reply 11") && texts.contains(&"chat 7"));
+        assert!(!texts.contains(&"reply 6") && !texts.contains(&"oldest typed turn"));
+        // The last two good results of this routine; failures and other routines stay out.
+        assert!(texts.contains(&"good result B") && texts.contains(&"good result C"));
+        assert!(!texts.contains(&"good result A"));
+        assert!(!texts.iter().any(|t| t.contains("não está disponível")));
+        assert!(!texts.contains(&"other routine result"));
+        assert!(!texts.contains(&"[tool result]\n1. id=x"));
+        assert_eq!(texts.last(), Some(&"[routine: Mail]\nCheck mail."));
     }
 
     #[test]
