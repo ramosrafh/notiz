@@ -33,9 +33,13 @@ pub async fn run_tool(
             send_email(
                 &config,
                 account_id,
-                call.arg("to"),
-                call.arg("subject"),
-                call.arg("body"),
+                &OutgoingEmail {
+                    to: call.arg("to"),
+                    cc: call.arg("cc"),
+                    subject: call.arg("subject"),
+                    body: call.arg("body"),
+                    reply_to: call.arg("reply_to"),
+                },
             )
             .await
         }
@@ -73,6 +77,8 @@ struct MessageRef {
 
 #[derive(Deserialize)]
 struct Message {
+    #[serde(default, rename = "threadId")]
+    thread_id: String,
     #[serde(default)]
     snippet: String,
     #[serde(default)]
@@ -232,13 +238,122 @@ pub async fn read_email(config: &OAuthConfig, account_id: Uuid, id: &str) -> Age
         body = format!("{}\n…(truncated)", &body[..end]);
     }
     Ok(format!(
-        "From: {}\nTo: {}\nDate: {}\nSubject: {}\n\n{}",
+        "Id: {id}\nFrom: {}\nTo: {}\nCc: {}\nDate: {}\nSubject: {}\n\n{}",
         header("From"),
         header("To"),
+        header("Cc"),
         header("Date"),
         header("Subject"),
         body,
     ))
+}
+
+/// An outgoing email. `reply_to` is the Gmail id of the message being answered:
+/// the send is threaded under it (threadId + In-Reply-To/References), and an
+/// empty `to`/`subject` falls back to the original's sender / "Re: subject".
+pub struct OutgoingEmail<'a> {
+    pub to: &'a str,
+    pub cc: &'a str,
+    pub subject: &'a str,
+    pub body: &'a str,
+    pub reply_to: &'a str,
+}
+
+/// Headers of the message being replied to, for threading.
+pub struct ReplyContext {
+    pub thread_id: String,
+    pub message_id: String,
+    pub references: String,
+    pub from: String,
+    pub reply_to: String,
+    pub subject: String,
+}
+
+/// Fetches the threading headers of a message (cheap `format=metadata`).
+pub async fn reply_context(
+    config: &OAuthConfig,
+    account_id: Uuid,
+    id: &str,
+) -> AgentResult<ReplyContext> {
+    let token = oauth::access_token(config, account_id).await?;
+    let client = reqwest::Client::new();
+    let message: Message = get_json(
+        &client,
+        &format!(
+            "{GMAIL_BASE}/messages/{id}?format=metadata&metadataHeaders=Message-ID\
+             &metadataHeaders=References&metadataHeaders=From&metadataHeaders=Reply-To\
+             &metadataHeaders=Subject"
+        ),
+        &token,
+    )
+    .await?;
+    let header = |name: &str| {
+        message
+            .payload
+            .headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .map(|h| h.value.trim().to_owned())
+            .unwrap_or_default()
+    };
+    Ok(ReplyContext {
+        thread_id: message.thread_id.clone(),
+        message_id: header("Message-ID"),
+        references: header("References"),
+        from: header("From"),
+        reply_to: header("Reply-To"),
+        subject: header("Subject"),
+    })
+}
+
+/// "Re: <subject>" unless it already starts with Re:.
+pub fn reply_subject(subject: &str) -> String {
+    let trimmed = subject.trim();
+    if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("re:") {
+        trimmed.to_owned()
+    } else {
+        format!("Re: {trimmed}")
+    }
+}
+
+/// RFC 2047-encodes a header value when it isn't plain ASCII, so accented
+/// subjects ("Reunião") arrive intact instead of mojibake.
+fn encode_header(value: &str) -> String {
+    if value.is_ascii() {
+        value.to_owned()
+    } else {
+        format!("=?UTF-8?B?{}?=", base64_std(value.as_bytes()))
+    }
+}
+
+/// Builds the RFC 822 message (CRLF line endings, UTF-8 body).
+fn build_raw(
+    email: &OutgoingEmail<'_>,
+    to: &str,
+    subject: &str,
+    ctx: Option<&ReplyContext>,
+) -> String {
+    let clean = |s: &str| s.replace(['\r', '\n'], " ");
+    let mut raw = format!("To: {}\r\n", clean(to));
+    if !email.cc.trim().is_empty() {
+        raw.push_str(&format!("Cc: {}\r\n", clean(email.cc)));
+    }
+    raw.push_str(&format!("Subject: {}\r\n", encode_header(&clean(subject))));
+    if let Some(ctx) = ctx
+        && !ctx.message_id.is_empty()
+    {
+        let references = if ctx.references.is_empty() {
+            ctx.message_id.clone()
+        } else {
+            format!("{} {}", ctx.references, ctx.message_id)
+        };
+        raw.push_str(&format!("In-Reply-To: {}\r\n", clean(&ctx.message_id)));
+        raw.push_str(&format!("References: {}\r\n", clean(&references)));
+    }
+    raw.push_str("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n");
+    raw.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n");
+    raw.push_str(&email.body.replace("\r\n", "\n").replace('\n', "\r\n"));
+    raw
 }
 
 /// Sends an email (write — only call after user approval). Returns a short
@@ -246,17 +361,34 @@ pub async fn read_email(config: &OAuthConfig, account_id: Uuid, id: &str) -> Age
 pub async fn send_email(
     config: &OAuthConfig,
     account_id: Uuid,
-    to: &str,
-    subject: &str,
-    body: &str,
+    email: &OutgoingEmail<'_>,
 ) -> AgentResult<String> {
+    let ctx = if email.reply_to.trim().is_empty() {
+        None
+    } else {
+        Some(reply_context(config, account_id, email.reply_to.trim()).await?)
+    };
+    let to = match (email.to.trim(), &ctx) {
+        ("", Some(ctx)) if !ctx.reply_to.is_empty() => ctx.reply_to.clone(),
+        ("", Some(ctx)) => ctx.from.clone(),
+        (to, _) => to.to_owned(),
+    };
+    if to.is_empty() {
+        return Err(AgentError::Config("send_email needs a recipient".into()));
+    }
+    let subject = match (email.subject.trim(), &ctx) {
+        ("", Some(ctx)) => reply_subject(&ctx.subject),
+        (subject, _) => subject.to_owned(),
+    };
     let token = oauth::access_token(config, account_id).await?;
     let client = reqwest::Client::new();
-    // Minimal RFC 822 message, base64url-encoded as Gmail requires.
-    let raw = format!(
-        "To: {to}\r\nSubject: {subject}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}"
-    );
-    let payload = serde_json::json!({ "raw": base64url(raw.as_bytes()) });
+    let raw = build_raw(email, &to, &subject, ctx.as_ref());
+    let mut payload = serde_json::json!({ "raw": base64url(raw.as_bytes()) });
+    if let Some(ctx) = &ctx
+        && !ctx.thread_id.is_empty()
+    {
+        payload["threadId"] = serde_json::Value::String(ctx.thread_id.clone());
+    }
     #[derive(Deserialize)]
     struct Sent {
         id: String,
@@ -268,7 +400,12 @@ pub async fn send_email(
         payload,
     )
     .await?;
-    Ok(format!("Email sent to {to} (id {}).", sent.id))
+    let threaded = if ctx.is_some() {
+        " as a reply in the thread"
+    } else {
+        ""
+    };
+    Ok(format!("Email sent to {to}{threaded} (id {}).", sent.id))
 }
 
 // --- Calendar ----------------------------------------------------------------
@@ -548,6 +685,15 @@ fn urlencode(input: &str) -> String {
     out
 }
 
+/// Standard base64 with padding (RFC 2047 encoded-words).
+fn base64_std(input: &[u8]) -> String {
+    let mut out = base64url(input).replace('-', "+").replace('_', "/");
+    while !out.len().is_multiple_of(4) {
+        out.push('=');
+    }
+    out
+}
+
 /// Base64url (no padding), as Gmail's `messages.send` expects for `raw`.
 fn base64url(input: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -662,6 +808,43 @@ fn strip_html(html: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn replies_are_threaded_with_cc_and_encoded_subjects() {
+        let email = OutgoingEmail {
+            to: "fabiano@gasmig.com.br",
+            cc: "time@driva.io",
+            subject: "",
+            body: "Olá, Fabiano.\nObrigado!",
+            reply_to: "abc",
+        };
+        let ctx = ReplyContext {
+            thread_id: "t1".into(),
+            message_id: "<m2@gasmig>".into(),
+            references: "<m1@gasmig>".into(),
+            from: "Fabiano <fabiano@gasmig.com.br>".into(),
+            reply_to: String::new(),
+            subject: "Gasmig - Reunião".into(),
+        };
+        let subject = reply_subject(&ctx.subject);
+        assert_eq!(subject, "Re: Gasmig - Reunião");
+        assert_eq!(reply_subject("RE: x"), "RE: x");
+        let raw = build_raw(&email, email.to, &subject, Some(&ctx));
+        assert!(raw.contains("Cc: time@driva.io\r\n"));
+        assert!(raw.contains("In-Reply-To: <m2@gasmig>\r\n"));
+        assert!(raw.contains("References: <m1@gasmig> <m2@gasmig>\r\n"));
+        assert!(raw.contains("Subject: =?UTF-8?B?"));
+        assert!(raw.ends_with("Olá, Fabiano.\r\nObrigado!"));
+        // A new email has no threading headers or Cc.
+        let fresh = OutgoingEmail {
+            cc: "",
+            reply_to: "",
+            ..email
+        };
+        let raw = build_raw(&fresh, fresh.to, "Hello", None);
+        assert!(!raw.contains("In-Reply-To") && !raw.contains("Cc:"));
+        assert!(raw.contains("Subject: Hello\r\n"));
+        assert_eq!(base64_std(b"Re"), "UmU=");
+    }
     #[test]
     fn base64url_matches_known_vectors() {
         // Standard RFC 4648 test vectors, base64url without padding.

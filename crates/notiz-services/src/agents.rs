@@ -1490,8 +1490,12 @@ pub fn tools_prompt(
              user. search_email only returns short previews cut mid-sentence: before you \
              summarize, quote, or answer about what an email says, call read_email{id} with the \
              id from the results (one call per email that matters) — never answer from a \
-             preview or say the full text is unavailable. send_email{to,subject,body}, \
-             list_events{max,days_back} \
+             preview or say the full text is unavailable. send_email{to,cc,subject,body,reply_to} \
+             — to REPLY to an email, set reply_to to that email's id (from search_email/\
+             read_email): it is sent inside the same Gmail thread; to/subject may then be left \
+             empty (they default to the original sender and \"Re: <subject>\"). cc is optional. \
+             Answer what the email actually says (questions, requests, tone), after reading it \
+             in full. list_events{max,days_back} \
              (days_back looks that many days into the past, default 7, for finished meetings), \
              read_notes{doc_id} (reads a meeting's attached notes doc; use the doc_id shown \
              by list_events), create_event{summary,start,end} (RFC3339 times). \

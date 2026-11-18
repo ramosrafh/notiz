@@ -203,7 +203,10 @@ pub fn builtin() -> Vec<PluginSpec> {
                     "Search messages by query (sender, subject, text).",
                 ),
                 ToolSpec::read("read_email", "Read a single message by id."),
-                ToolSpec::write("send_email", "Send an email (requires approval)."),
+                ToolSpec::write(
+                    "send_email",
+                    "Send a new email or a threaded reply (requires approval).",
+                ),
             ],
         },
         PluginSpec {

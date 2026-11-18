@@ -703,6 +703,9 @@ struct Notiz {
     /// An approved email waiting for Gmail to confirm delivery. It becomes a
     /// collapsible "Sent email" card only after the send succeeds.
     sending_email: Option<PendingTool>,
+    /// Set while the app reads an email in full before showing a reply draft
+    /// for it; the read's result then asks the model to redraft from it.
+    reading_before_reply: Option<String>,
     /// Guards against runaway tool loops within a single user turn.
     tool_depth: u32,
     /// An in-flight delegation: the lead agent, the teammate it handed off to,
@@ -1310,6 +1313,7 @@ impl Notiz {
                 delegation: None,
                 expanded_handoffs: HashSet::new(),
                 sending_email: None,
+                reading_before_reply: None,
                 chat_anim: 0,
                 typing: None,
                 streaming: None,
@@ -2970,10 +2974,17 @@ impl Notiz {
                         usage: None,
                     });
                 }
-                let summary = match result {
+                let mut summary = match result {
                     Ok(output) => output,
                     Err(error) => format!("Tool error: {error}"),
                 };
+                if let Some(id) = self.reading_before_reply.take() {
+                    summary.push_str(&format!(
+                        "\n\n(This is the full email you are replying to. Now write the reply as \
+                         a send_email call with reply_to=\"{id}\", answering what it actually \
+                         says — its questions, requests and tone.)"
+                    ));
+                }
                 // Feed the tool result back as context and let the model continue.
                 self.chat_messages.push(ChatMessage {
                     role: ChatRole::User,
@@ -4266,6 +4277,65 @@ impl Notiz {
             call,
             edited: false,
         };
+        let mut pending = pending;
+
+        // Email replies, GrokBot-style: thread the reply under the original and
+        // make sure the model has read that original in full before drafting.
+        if spec.id == plugins::GMAIL_ID && pending.call.tool == "send_email" {
+            if pending.call.arg("reply_to").trim().is_empty()
+                && let Some(id) = infer_reply_to(
+                    &self.chat_messages,
+                    pending.call.arg("to"),
+                    pending.call.arg("subject"),
+                )
+            {
+                pending.call.args.insert("reply_to".to_owned(), id);
+            }
+            // A reply may leave to/subject empty: show the real defaults
+            // (original sender, "Re: subject") so the card is complete.
+            if let Some((from, subject)) =
+                seen_email_by_id(&self.chat_messages, pending.call.arg("reply_to"))
+            {
+                if pending.call.arg("to").trim().is_empty() {
+                    let address = from
+                        .split_once('<')
+                        .map(|(_, rest)| rest.trim_end_matches('>').trim().to_owned())
+                        .unwrap_or_else(|| from.trim().to_owned());
+                    pending.call.args.insert("to".to_owned(), address);
+                }
+                if pending.call.arg("subject").trim().is_empty() {
+                    pending.call.args.insert(
+                        "subject".to_owned(),
+                        notiz_services::google::reply_subject(&subject),
+                    );
+                }
+            }
+            let reply_to = pending.call.arg("reply_to").trim().to_owned();
+            if !reply_to.is_empty() && !read_in_exchange(&self.chat_messages, &reply_to) {
+                // Replace the premature draft with a read of the original; the
+                // model then drafts again from the full text (bounded by depth).
+                self.tool_depth += 1;
+                if self.tool_depth <= 6 {
+                    if let Some(last) = self.chat_messages.last_mut()
+                        && last.role == ChatRole::Assistant
+                        && notiz_services::agents::parse_tool_call(&last.content).is_some()
+                    {
+                        last.content = format!(
+                            "{{\"tool\":\"read_email\",\"args\":{{\"id\":\"{reply_to}\"}}}}"
+                        );
+                        last.at = None;
+                    }
+                    self.persist_history(agent_id);
+                    pending.call = notiz_services::agents::ToolCall {
+                        tool: "read_email".to_owned(),
+                        account: pending.call.account.clone(),
+                        args: [("id".to_owned(), reply_to.clone())].into_iter().collect(),
+                    };
+                    self.reading_before_reply = Some(reply_to);
+                    return Some(self.execute_tool(pending));
+                }
+            }
+        }
 
         if write {
             // Write tools wait for the user's Approve in the chat. Email drafts
@@ -6137,10 +6207,17 @@ impl Notiz {
                 ..container::Style::default()
             })
         };
+        let is_reply = !arg("reply_to").trim().is_empty();
         let header = row![
             lucide_icon("\u{E33D}").size(15).color(MUTED),
             text("Mail").size(13).color(TEXT),
-            text("· Draft reply").size(13).color(DIM),
+            text(if is_reply {
+                "· Draft reply"
+            } else {
+                "· Draft email"
+            })
+            .size(13)
+            .color(DIM),
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center);
@@ -6171,7 +6248,7 @@ impl Notiz {
             .line_height(1.55)
             .padding([4, 6])
             .style(theme::draft_editor);
-        column![
+        let mut card = column![
             header,
             subject,
             row![
@@ -6184,11 +6261,29 @@ impl Notiz {
             .spacing(10)
             .align_y(iced::Alignment::Center),
             field("To", "to"),
-            divider(),
-            body,
+            field("Cc", "cc"),
         ]
-        .spacing(8)
-        .into()
+        .spacing(8);
+        if is_reply {
+            // The original being answered, so the user knows it's threaded.
+            let original = seen_email_by_id(&self.chat_messages, arg("reply_to"))
+                .map(|(from, subject)| format!("{} — {}", display_sender(&from), subject))
+                .unwrap_or_else(|| "the original email".to_owned());
+            card = card.push(
+                row![
+                    text("Reply").size(13).color(DIM).width(44.0),
+                    text(original)
+                        .size(13)
+                        .color(MUTED)
+                        .width(Fill)
+                        .wrapping(iced::widget::text::Wrapping::None),
+                ]
+                .spacing(4)
+                .padding([0, 6])
+                .align_y(iced::Alignment::Center),
+            );
+        }
+        card.push(divider()).push(body).into()
     }
 
     /// Approval preview for a `schedule_routine` call: title, cadence, and the
@@ -10365,6 +10460,108 @@ fn current_exchange_start(history: &[ChatMessage]) -> Option<usize> {
         .rposition(|m| m.role == ChatRole::User && !is_internal_message(m))
 }
 
+/// The Gmail id of the email a draft answers: the most recent email seen in a
+/// tool result whose subject matches the draft's ("Re: X" ↔ "X") or whose
+/// sender is the draft's recipient. Subject+sender matches win.
+fn infer_reply_to(history: &[ChatMessage], to: &str, subject: &str) -> Option<String> {
+    let norm = |s: &str| {
+        let mut s = s.trim();
+        while s.len() >= 3
+            && (s[..3].eq_ignore_ascii_case("re:") || s[..3].eq_ignore_ascii_case("fw:"))
+        {
+            s = s[3..].trim_start();
+        }
+        s.to_lowercase()
+    };
+    let subject = norm(subject);
+    let to = to.trim().to_lowercase();
+    let mut fallback = None;
+    for message in history.iter().rev() {
+        if message.role != ChatRole::User || !message.content.starts_with("[tool result]") {
+            continue;
+        }
+        for (id, from, subj) in seen_emails(&message.content) {
+            let subject_hit = !subject.is_empty() && norm(&subj) == subject;
+            let sender_hit = !to.is_empty() && from.to_lowercase().contains(&to);
+            if subject_hit && (sender_hit || to.is_empty()) {
+                return Some(id);
+            }
+            if fallback.is_none() && (subject_hit || sender_hit) {
+                fallback = Some(id);
+            }
+        }
+    }
+    fallback
+}
+
+/// (id, from, subject) of emails in a tool result, from both the
+/// `search_email` list lines and the `read_email` header block.
+fn seen_emails(result: &str) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for line in result.lines() {
+        // "1. id=… | From: … | Subject: … | date"
+        if let Some(rest) = line.split_once("id=").map(|(_, r)| r) {
+            let parts: Vec<&str> = rest.split(" | ").collect();
+            if parts.len() >= 3 {
+                let from = parts[1].trim_start_matches("From: ").to_owned();
+                let subject = parts[2].trim_start_matches("Subject: ").to_owned();
+                out.push((parts[0].trim().to_owned(), from, subject));
+            }
+        }
+    }
+    // read_email: "Id: …\nFrom: …\n…\nSubject: …"
+    let field = |name: &str| {
+        result
+            .lines()
+            .find_map(|l| l.strip_prefix(name))
+            .map(|v| v.trim().to_owned())
+    };
+    if let (Some(id), Some(from), Some(subject)) =
+        (field("Id: "), field("From: "), field("Subject: "))
+    {
+        out.push((id, from, subject));
+    }
+    out
+}
+
+/// (from, subject) of an email already seen in the conversation's tool results.
+fn seen_email_by_id(history: &[ChatMessage], id: &str) -> Option<(String, String)> {
+    let id = id.trim();
+    history
+        .iter()
+        .rev()
+        .filter(|m| m.role == ChatRole::User && m.content.starts_with("[tool result]"))
+        .flat_map(|m| seen_emails(&m.content))
+        .find(|(seen, _, _)| seen == id)
+        .map(|(_, from, subject)| (from, subject))
+}
+
+/// "Fabiano Santos <f@x.com>" → "Fabiano Santos"; bare addresses stay.
+fn display_sender(from: &str) -> &str {
+    match from.split_once('<') {
+        Some((name, _)) if !name.trim().is_empty() => name.trim().trim_matches('"'),
+        _ => from.trim(),
+    }
+}
+
+/// Whether email `id` was read in full during the last two exchanges (the
+/// current one, or the one a pending draft is being refined from).
+fn read_in_exchange(history: &[ChatMessage], id: &str) -> bool {
+    let typed: Vec<usize> = history
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == ChatRole::User && !is_internal_message(m))
+        .map(|(i, _)| i)
+        .collect();
+    let from = typed.iter().rev().nth(1).copied().unwrap_or(0);
+    let marker = format!("Id: {id}\n");
+    history[from..].iter().any(|m| {
+        m.role == ChatRole::User
+            && m.content.starts_with("[tool result]")
+            && m.content.contains(&marker)
+    })
+}
+
 /// Shortens tool results that belong to earlier exchanges so the context keeps
 /// the conversation itself; results of the current exchange stay whole.
 fn condense_old_tool_results(history: &[ChatMessage]) -> Vec<ChatMessage> {
@@ -10510,10 +10707,14 @@ const SENT_EMAIL_MARKER: &str = "[sent email]";
 
 fn sent_email_record(sent: &PendingTool) -> String {
     let call = &sent.call;
+    let mut to = call.arg("to").to_owned();
+    if !call.arg("cc").trim().is_empty() {
+        to = format!("{to} · cc {}", call.arg("cc").trim());
+    }
     format!(
         "{SENT_EMAIL_MARKER}\nfrom: {}\nto: {}\nsubject: {}\n\n{}",
         sent.account_label,
-        call.arg("to"),
+        to,
         call.arg("subject"),
         call.arg("body")
     )
@@ -11921,6 +12122,53 @@ mod tests {
         assert!(built[0].content.starts_with("Conversation summary so far:"));
         assert!(!built.iter().any(|m| m.content == "first question"));
         assert!(built.iter().any(|m| m.content == "second answer"));
+    }
+
+    #[test]
+    fn replies_find_the_original_email_and_require_a_full_read() {
+        let msg = |role, content: &str| ChatMessage {
+            role,
+            content: content.to_owned(),
+            at: None,
+            usage: None,
+        };
+        let search = msg(
+            ChatRole::User,
+            "[tool result]\n1. id=aaa | From: Driva <n@clickup.com> | Subject: Bug | date\n   x\n\
+             2. id=bbb | From: Fabiano Santos <fabiano@gasmig.com.br> | Subject: Gasmig - Projeto Cemig | date\n   Olá",
+        );
+        let history = vec![
+            msg(ChatRole::User, "quais e-mails chegaram?"),
+            search,
+            msg(ChatRole::Assistant, "Nova resposta do Fabiano."),
+            msg(ChatRole::User, "quero responder o Fabiano"),
+        ];
+        assert_eq!(
+            infer_reply_to(
+                &history,
+                "fabiano@gasmig.com.br",
+                "Re: Gasmig - Projeto Cemig"
+            )
+            .as_deref(),
+            Some("bbb")
+        );
+        assert_eq!(
+            infer_reply_to(&history, "", "RE: gasmig - projeto cemig").as_deref(),
+            Some("bbb")
+        );
+        assert_eq!(infer_reply_to(&history, "someone@else.com", "Hello"), None);
+        assert_eq!(
+            seen_email_by_id(&history, "bbb").map(|(from, _)| display_sender(&from).to_owned()),
+            Some("Fabiano Santos".to_owned())
+        );
+        // Only a preview was seen: the full read is still required.
+        assert!(!read_in_exchange(&history, "bbb"));
+        let mut read = history.clone();
+        read.push(msg(
+            ChatRole::User,
+            "[tool result]\nId: bbb\nFrom: Fabiano <fabiano@gasmig.com.br>\nSubject: Gasmig\n\nTexto completo",
+        ));
+        assert!(read_in_exchange(&read, "bbb"));
     }
 
     #[test]
