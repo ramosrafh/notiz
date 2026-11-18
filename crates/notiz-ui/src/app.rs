@@ -5518,11 +5518,15 @@ impl Notiz {
             log = log.push(self.approval_card(pending));
         }
         // Show the "thinking" bubble while a reply is in flight, but hide it
-        // once a streamed reply has started rendering its own live bubble.
-        let streaming_visible = self
-            .streaming
-            .as_ref()
-            .is_some_and(|state| state.bubble.is_some());
+        // once a streamed reply is visibly growing its own live bubble. When
+        // only a lead-in ("I'll prepare…") is shown and the model is now
+        // silently emitting a tool call (e.g. a whole email draft), keep the
+        // indicator so the chat doesn't look frozen.
+        let streaming_visible = self.streaming.as_ref().is_some_and(|state| {
+            state.bubble.is_some()
+                && notiz_services::agents::visible_stream_text(&state.text).len()
+                    >= state.text.trim_end().len()
+        });
         if self.chat_sending && !streaming_visible {
             log = log.push(self.thinking_bubble(active));
         }
