@@ -3836,6 +3836,26 @@ impl Notiz {
         if let Some(task) = self.handle_tool_reply(responder, &reply) {
             return task;
         }
+        // Models copy old failures still in the history ("account disconnected",
+        // "tool unavailable") and answer without even trying the tool. When the
+        // agent does have tools, drop that claim and nudge it once to call one.
+        if claims_tools_unavailable(&reply)
+            && !exchange_had_tool_failure(&self.chat_messages)
+            && self
+                .agent_config
+                .agent(responder)
+                .and_then(|agent| self.tools_prompt_for(agent))
+                .is_some()
+        {
+            self.chat_messages.push(ChatMessage {
+                role: ChatRole::User,
+                content: TOOLS_AVAILABLE_NUDGE.to_owned(),
+                at: None,
+                usage: None,
+            });
+            self.persist_history(responder);
+            return self.fire_completion(responder);
+        }
         // If this agent may delegate and its whole reply is a `@teammate …`
         // handoff, run that teammate and fold its answer back to this (lead)
         // agent — do NOT also show the raw `@teammate …` line as a chat bubble
@@ -10546,8 +10566,60 @@ fn render_transcript(messages: &[ChatMessage]) -> String {
 const SUMMARIZE_INSTRUCTION: &str = "You compress a conversation into a compact \
     running summary that preserves everything needed to continue it: decisions, \
     facts, open questions, user preferences, names, numbers, and any task state. \
-    Write terse notes, not prose. Keep it under 250 words. Reply with only the \
-    summary.";
+    Do not record tool, connection, or account failures: they are transient, and \
+    the tools work again later. Write terse notes, not prose. Keep it under 250 \
+    words. Reply with only the summary.";
+
+/// Internal nudge (hidden as a `[tool error]` turn) sent once when the model
+/// claims its tools are unavailable even though the agent has them.
+const TOOLS_AVAILABLE_NUDGE: &str = "[tool error] Your tools ARE available and connected \
+    right now; earlier failures in this conversation were transient. Do not say a tool or \
+    account is unavailable without trying it: call the tool now.";
+
+/// Whether a reply gives up claiming its tools/account are unavailable
+/// (pt-BR or English), without having tried them.
+fn claims_tools_unavailable(reply: &str) -> bool {
+    let lower = reply.to_lowercase();
+    let tool_word = ["ferramenta", "conta", "acesso", "tool", "account", "access"]
+        .iter()
+        .any(|w| lower.contains(w));
+    let unavailable = [
+        "não está disponível",
+        "não estão disponíveis",
+        "indisponív",
+        "desconectad",
+        "não tenho acesso",
+        "not available",
+        "unavailable",
+        "disconnected",
+        "don't have access",
+        "do not have access",
+    ]
+    .iter()
+    .any(|w| lower.contains(w));
+    tool_word && unavailable && reply.len() < 600
+}
+
+/// Whether the current exchange (since the last message the user typed or a
+/// routine injected) already nudged the model or hit a real tool error — then
+/// an "unavailable" reply is genuine and must not be retried (no loops).
+fn exchange_had_tool_failure(messages: &[ChatMessage]) -> bool {
+    for message in messages.iter().rev() {
+        let content = message.content.trim_start();
+        if message.role == ChatRole::User {
+            if content.starts_with(TOOLS_AVAILABLE_NUDGE)
+                || content.starts_with("[tool error]")
+                || (content.starts_with("[tool result]") && content.contains("Tool error"))
+            {
+                return true;
+            }
+            if !content.starts_with("[tool") {
+                return false;
+            }
+        }
+    }
+    false
+}
 
 /// Parses a `daily_hours` tool argument into a list of valid hours (0..=23).
 /// Accepts a JSON array ("[8,12,16,18]"), or a loose comma/space separated list
@@ -11845,6 +11917,49 @@ mod tests {
         assert!(built[0].content.starts_with("Conversation summary so far:"));
         assert!(!built.iter().any(|m| m.content == "first question"));
         assert!(built.iter().any(|m| m.content == "second answer"));
+    }
+
+    #[test]
+    fn unavailable_claims_are_nudged_once_unless_a_tool_really_failed() {
+        let msg = |role, content: &str| ChatMessage {
+            role,
+            content: content.to_owned(),
+            at: None,
+            usage: None,
+        };
+        assert!(claims_tools_unavailable(
+            "Não foi possível verificar os e-mails nesta execução porque a ferramenta de busca não está disponível."
+        ));
+        assert!(claims_tools_unavailable(
+            "Não consigo rodar agora: a conta rafael@driva.com.br continua desconectada."
+        ));
+        assert!(!claims_tools_unavailable(
+            "Resumo: Bruno enviou os arquivos."
+        ));
+
+        let routine = msg(ChatRole::User, "[routine: Resumo]\nVerifique os e-mails.");
+        // Fresh run, model gave up without trying: nudge.
+        assert!(!exchange_had_tool_failure(std::slice::from_ref(&routine)));
+        // Already nudged in this run: don't loop.
+        assert!(exchange_had_tool_failure(&[
+            routine.clone(),
+            msg(ChatRole::Assistant, "indisponível"),
+            msg(ChatRole::User, TOOLS_AVAILABLE_NUDGE),
+        ]));
+        // A real tool error in this run: the claim is genuine.
+        assert!(exchange_had_tool_failure(&[
+            routine.clone(),
+            msg(ChatRole::Assistant, "{\"tool\":\"search_email\"}"),
+            msg(
+                ChatRole::User,
+                "[tool result]\nTool error: account is not connected"
+            ),
+        ]));
+        // An old failure before the current run doesn't count.
+        assert!(!exchange_had_tool_failure(&[
+            msg(ChatRole::User, "[tool result]\nTool error: invalid_grant"),
+            routine,
+        ]));
     }
 
     #[test]
