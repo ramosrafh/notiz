@@ -4202,6 +4202,12 @@ impl Notiz {
         if let Some(task) = self.handle_tool_reply(responder, &reply) {
             return task;
         }
+        // An explicit "full email" request must never be answered from a Gmail
+        // preview. If the model gives up without calling read_email, recover the
+        // best id from the recent search result and run the read deterministically.
+        if let Some(task) = self.retry_full_email_read(responder, &reply) {
+            return task;
+        }
         // Models copy old failures still in the history ("account disconnected",
         // "tool unavailable") and answer without even trying the tool. When the
         // agent does have tools, drop that claim and nudge it once to call one.
@@ -4469,6 +4475,45 @@ impl Notiz {
             .map(|r| (r.title.clone(), r.cadence_label()))
             .collect();
         notiz_services::agents::tools_prompt(&tools, &accounts, &routines)
+    }
+
+    /// Recovers an explicit full-email request when the model answers without
+    /// calling Gmail. This is deterministic and one-shot.
+    fn retry_full_email_read(&mut self, agent_id: Uuid, reply: &str) -> Option<Task<Message>> {
+        let request = self
+            .chat_messages
+            .iter()
+            .rev()
+            .find(|message| message.role == ChatRole::User && !is_internal_message(message))?;
+        if !asks_for_full_email(&request.content)
+            || reply.contains("\"tool\":\"read_email\"")
+            || current_exchange_has_read_email(&self.chat_messages)
+        {
+            return None;
+        }
+        let agent = self.agent_config.agent(agent_id)?;
+        if !agent
+            .enabled_plugins
+            .iter()
+            .any(|id| id == plugins::GMAIL_ID)
+            || !self
+                .agent_config
+                .ready_plugins()
+                .iter()
+                .any(|id| id == plugins::GMAIL_ID)
+        {
+            return None;
+        }
+        let state = self.agent_config.plugin(plugins::GMAIL_ID)?;
+        let account = state.accounts.first()?.clone();
+        let id = latest_email_id_before_current_exchange(&self.chat_messages)?;
+        let call = notiz_services::agents::ToolCall {
+            tool: "read_email".to_owned(),
+            account: Some(account.label),
+            args: [("id".to_owned(), id)].into_iter().collect(),
+        };
+        self.persist_history(agent_id);
+        self.handle_tool_reply(agent_id, &call.to_json())
     }
 
     /// Inspects a model reply for a tool call. Returns a task when a tool is
@@ -11645,6 +11690,62 @@ fn seen_email_by_id(history: &[ChatMessage], id: &str) -> Option<(String, String
         .map(|(_, from, subject)| (from, subject))
 }
 
+/// Whether the user's latest request explicitly asks for the full body of an
+/// email, rather than a summary based on a search preview.
+fn asks_for_full_email(request: &str) -> bool {
+    let request = request.to_lowercase();
+    [
+        "e-mail completo",
+        "email completo",
+        "corpo completo",
+        "texto completo",
+        "mensagem completa",
+        "ler o e-mail",
+        "ler o email",
+        "ler a mensagem",
+        "full email",
+        "complete email",
+        "full message",
+        "read the email",
+        "read the message",
+    ]
+    .iter()
+    .any(|phrase| request.contains(phrase))
+}
+
+/// Finds whether the current exchange already executed `read_email`.
+fn current_exchange_has_read_email(history: &[ChatMessage]) -> bool {
+    let start = current_exchange_start(history).unwrap_or(history.len());
+    history[start..].iter().any(|message| {
+        message.role == ChatRole::User
+            && message.content.starts_with("[tool result]")
+            && message.content.contains("Id: ")
+    })
+}
+
+/// Gets the most relevant message id before the current request. A full read
+/// wins over a search list; otherwise use the newest item in the latest search.
+fn latest_email_id_before_current_exchange(history: &[ChatMessage]) -> Option<String> {
+    let current = current_exchange_start(history).unwrap_or(history.len());
+    for message in history[..current].iter().rev() {
+        if message.role != ChatRole::User || !message.content.starts_with("[tool result]") {
+            continue;
+        }
+        if let Some(id) = message
+            .content
+            .lines()
+            .find_map(|line| line.strip_prefix("Id: ").map(str::trim))
+            .filter(|id| !id.is_empty())
+        {
+            return Some(id.to_owned());
+        }
+        if let Some((id, _, _)) = seen_emails(&message.content).into_iter().next() {
+            return Some(id);
+        }
+    }
+    None
+}
+
 /// "Fabiano Santos <f@x.com>" → "Fabiano Santos"; bare addresses stay.
 fn display_sender(from: &str) -> &str {
     match from.split_once('<') {
@@ -13547,6 +13648,56 @@ mod tests {
         assert!(!texts.contains(&"other routine result"));
         assert!(!texts.contains(&"[tool result]\n1. id=x"));
         assert_eq!(texts.last(), Some(&"[routine: Mail]\nCheck mail."));
+    }
+
+    #[test]
+    fn full_email_requests_are_detected_and_use_the_latest_result_id() {
+        assert!(asks_for_full_email("veja o e-mail completo da Jorūnė"));
+        assert!(asks_for_full_email("show me the full email"));
+        assert!(!asks_for_full_email("qual foi o assunto do e-mail?"));
+
+        let message = |role, content: &str| ChatMessage {
+            role,
+            content: content.to_owned(),
+            at: None,
+            usage: None,
+        };
+        let history = vec![
+            message(ChatRole::User, "busque os emails da Jorūnė"),
+            message(
+                ChatRole::User,
+                "[tool result]\n1. id=older | From: Jorūnė | Subject: Old | date\n",
+            ),
+            message(ChatRole::Assistant, "Encontrei um e-mail."),
+            message(ChatRole::User, "veja o e-mail completo"),
+        ];
+        assert_eq!(
+            latest_email_id_before_current_exchange(&history).as_deref(),
+            Some("older")
+        );
+        assert!(!current_exchange_has_read_email(&history));
+
+        let mut read = history;
+        read.push(message(
+            ChatRole::User,
+            "[tool result]\nId: full\nFrom: Jorūnė\nSubject: Old\n\nbody",
+        ));
+        assert!(current_exchange_has_read_email(&read));
+    }
+
+    #[test]
+    fn full_email_detector_handles_the_explicit_phrases_only() {
+        for request in [
+            "me mostra o corpo completo",
+            "ler a mensagem inteira",
+            "read the message in full",
+            "complete email please",
+        ] {
+            assert!(asks_for_full_email(request), "{request}");
+        }
+        for request in ["resuma o e-mail", "qual o desconto?", "procure a conversa"] {
+            assert!(!asks_for_full_email(request), "{request}");
+        }
     }
 
     #[test]

@@ -1575,7 +1575,10 @@ pub fn tools_prompt(
              user. search_email only returns short previews cut mid-sentence: before you \
              summarize, quote, or answer about what an email says, call read_email{id} with the \
              id from the results (one call per email that matters) — never answer from a \
-             preview or say the full text is unavailable. send_email{to,cc,subject,body,reply_to} \
+             preview or say the full text is unavailable. If the user says \'full email\', \'complete \
+             email\', \'corpo completo\' or asks to see the email, call read_email even if an earlier \
+             answer claimed it was unavailable; use the best matching id from the latest search/read \
+             result and do not answer until that tool returns. send_email{to,cc,subject,body,reply_to} \
              — to REPLY to an email, set reply_to to that email's id (from search_email/\
              read_email): it is sent inside the same Gmail thread; to/subject may then be left \
              empty (they default to the original sender and \"Re: <subject>\"). cc is optional. \
