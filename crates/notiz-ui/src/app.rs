@@ -47,6 +47,9 @@ const TREE_NOTE_ICON_WIDTH: f32 = 30.0;
 const TREE_ACTION_WIDTH: f32 = 28.0;
 const TREE_ROW_PADDING_X: u16 = 8;
 const INSPECTOR_WIDTH: f32 = 288.0;
+/// The agent drawer is wider than the notes inspector: it holds forms, file
+/// lists and the live computer preview.
+const AGENT_PANEL_WIDTH: f32 = 360.0;
 /// Fixed size for the Settings sheet so switching tabs doesn't resize it.
 const SETTINGS_WIDTH: f32 = 560.0;
 const SETTINGS_HEIGHT: f32 = 600.0;
@@ -479,6 +482,11 @@ enum Message {
     AgentEditorToggleMemory(bool),
     AgentEditorToggleDelegate(bool),
     AgentEditorTogglePrivateComputer(bool),
+    AgentPanelTab(AgentPanelTab),
+    AgentFilesLoaded(Vec<notiz_services::agents::AgentFile>),
+    OpenAgentFile(std::path::PathBuf),
+    ToggleAgentComputer(bool),
+    ComputerExpand(bool),
     /// Show the agent computer for the open agent (starts it if needed).
     ComputerOpen,
     /// Hide the viewer (the browser keeps running).
@@ -577,6 +585,16 @@ enum SourceField {
     BaseUrl(String),
     KeyVar(String),
     InlineKey(String),
+}
+
+/// Tabs of the agent drawer (GrokBot-style): settings, generated files, and
+/// the agent computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum AgentPanelTab {
+    #[default]
+    Details,
+    Files,
+    Computer,
 }
 
 /// Which tab is shown in the Settings sheet.
@@ -713,6 +731,8 @@ struct Notiz {
     chat_start: usize,
     /// The agent computer's live viewer (see [`ComputerView`]).
     computer: ComputerView,
+    agent_tab: AgentPanelTab,
+    agent_files: Vec<notiz_services::agents::AgentFile>,
     /// An active microphone capture, while dictation is recording.
     dictation: Option<notiz_services::dictation::Recording>,
     /// True while the recorded audio is being transcribed.
@@ -814,6 +834,8 @@ struct ComputerView {
     url_input: String,
     /// The user drives the browser (clicks/keys are forwarded).
     control: bool,
+    /// Shown as a large popup over the chat instead of the drawer preview.
+    expanded: bool,
     /// Last cursor position over the view, in page pixels.
     cursor: (f32, f32),
     input: Option<tokio::sync::mpsc::UnboundedSender<notiz_services::computer::Input>>,
@@ -1377,6 +1399,8 @@ impl Notiz {
                 chat_at_bottom: true,
                 window_focused: true,
                 computer: ComputerView::default(),
+                agent_tab: AgentPanelTab::Details,
+                agent_files: Vec::new(),
                 dictation: None,
                 transcribing: false,
                 compacting: false,
@@ -2563,7 +2587,7 @@ impl Notiz {
                     ANIM_FRAME_SCALE,
                 );
                 let agent_config_target = if self.agent_config_open && self.agent_editor.is_some() {
-                    INSPECTOR_WIDTH
+                    AGENT_PANEL_WIDTH
                 } else {
                     0.0
                 };
@@ -3215,6 +3239,54 @@ impl Notiz {
                 if let Some(editor) = self.agent_editor.as_mut() {
                     editor.memory_enabled = enabled;
                     editor.dirty = true;
+                }
+            }
+            Message::AgentPanelTab(tab) => {
+                self.agent_tab = tab;
+                match tab {
+                    AgentPanelTab::Files => return self.load_agent_files(),
+                    // The Computer tab shows a live preview, so start the stream.
+                    AgentPanelTab::Computer if self.agent_has_computer() => {
+                        return self.update(Message::ComputerOpen);
+                    }
+                    _ => {}
+                }
+            }
+            Message::AgentFilesLoaded(files) => self.agent_files = files,
+            Message::OpenAgentFile(path) => {
+                notiz_services::oauth::open_browser(&path.to_string_lossy());
+            }
+            Message::ToggleAgentComputer(on) => {
+                let mut target = None;
+                if let Some(editor) = self.agent_editor.as_mut() {
+                    editor
+                        .enabled_plugins
+                        .retain(|existing| existing != plugins::COMPUTER_ID);
+                    if on {
+                        editor.enabled_plugins.push(plugins::COMPUTER_ID.to_owned());
+                    }
+                    target = editor.id.map(|id| (id, editor.enabled_plugins.clone()));
+                }
+                // Enabling is immediate (no Save round-trip), like GrokBot: only
+                // the plugin list is written; other unsaved edits stay a draft.
+                if let Some((id, enabled)) = target
+                    && let Some(agent) = self.agent_config.agents.iter_mut().find(|a| a.id == id)
+                {
+                    agent.enabled_plugins = enabled;
+                    self.persist_agents();
+                }
+                // Switching off only hides it: the browser may be shared with
+                // other agents (Stop is explicit, in the Computer tab).
+                return self.update(if on {
+                    Message::ComputerOpen
+                } else {
+                    Message::ComputerHide
+                });
+            }
+            Message::ComputerExpand(expanded) => {
+                self.computer.expanded = expanded;
+                if !expanded {
+                    self.computer.control = false;
                 }
             }
             Message::AgentEditorTogglePrivateComputer(enabled) => {
@@ -4392,6 +4464,32 @@ impl Notiz {
             ));
         }
 
+        // `save_file` is built in: it writes into the agent's own Files folder
+        // (shown in the drawer's Files tab), so it runs without approval.
+        if call.tool == "save_file" {
+            self.tool_depth += 1;
+            if self.tool_depth > 6 {
+                self.chat_sending = false;
+                return Some(Task::none());
+            }
+            let name = call.arg("name").to_owned();
+            let result = self
+                .agent_memory
+                .save_file(agent_id, &name, call.arg("content").as_bytes())
+                .map(|path| {
+                    format!(
+                        "Saved {} to the user's Files tab.",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    )
+                })
+                .map_err(|error| error.to_string());
+            let mut tasks = vec![Task::done(Message::ToolFinished(agent_id, result))];
+            if self.agent_editor.as_ref().and_then(|editor| editor.id) == Some(agent_id) {
+                tasks.push(self.load_agent_files());
+            }
+            return Some(Task::batch(tasks));
+        }
+
         // `schedule_routine` is a built-in (not a plugin) write tool: it saves a
         // recurring prompt. Show the approval card and let ApproveTool persist it.
         if call.tool == "schedule_routine" {
@@ -4938,7 +5036,19 @@ impl Notiz {
             .and_then(|id| self.agent_config.provider(id))
             .cloned();
         self.agent_editor = Some(editor);
-        if let Some(provider) = provider {
+        // Keep the chosen tab across agents (Computer falls back to Details
+        // when this agent has it off); files are refreshed in the background.
+        if self.agent_tab == AgentPanelTab::Computer && !self.agent_has_computer() {
+            self.agent_tab = AgentPanelTab::Details;
+        }
+        self.agent_files.clear();
+        let files = self.load_agent_files();
+        let preview = if self.agent_tab == AgentPanelTab::Computer {
+            self.update(Message::ComputerOpen)
+        } else {
+            Task::none()
+        };
+        let models = if let Some(provider) = provider {
             if let Some(ed) = self.agent_editor.as_mut() {
                 ed.loading_models = true;
             }
@@ -4947,7 +5057,8 @@ impl Notiz {
             })
         } else {
             Task::none()
-        }
+        };
+        Task::batch([models, files, preview])
     }
 
     /// Builds the editor draft, pre-filled when editing an existing agent.
@@ -5002,6 +5113,28 @@ impl Notiz {
     /// animate out) — only mirrors its fields into the config and clears dirty.
     /// Used before the editor is replaced or dropped so an in-progress
     /// role/function (or any field) is never silently lost.
+    /// Whether the agent open in the drawer has its Computer switched on.
+    fn agent_has_computer(&self) -> bool {
+        self.agent_editor.as_ref().is_some_and(|editor| {
+            editor
+                .enabled_plugins
+                .iter()
+                .any(|id| id == plugins::COMPUTER_ID)
+        })
+    }
+
+    /// Reads the drawer agent's generated files off the UI thread.
+    fn load_agent_files(&self) -> Task<Message> {
+        let Some(id) = self.agent_editor.as_ref().and_then(|editor| editor.id) else {
+            return Task::done(Message::AgentFilesLoaded(Vec::new()));
+        };
+        let store = self.agent_memory.clone();
+        Task::perform(
+            async move { store.list_files(id) },
+            Message::AgentFilesLoaded,
+        )
+    }
+
     fn commit_dirty_editor(&mut self) {
         let should = self
             .agent_editor
@@ -5262,7 +5395,7 @@ impl Notiz {
             .width(Fill)
             .height(Fill);
         // Slide the config panel in/out as a rigid drawer: it keeps its full
-        // INSPECTOR_WIDTH (text laid out once, never reflowing) and is pinned at
+        // AGENT_PANEL_WIDTH (text laid out once, never reflowing) and is pinned at
         // `window_width - agent_config_width`, so it translates in from the right
         // edge as one block — a plain slide, with no clip/wipe on the text.
         let base: Element<'_, Message> = if self.agent_config_width > 1.0
@@ -5270,12 +5403,12 @@ impl Notiz {
             && let Some(editor) = &self.agent_editor
         {
             // Reserve the drawer's animated width in the row so the chat shrinks
-            // as it opens, then overlay the real panel at full INSPECTOR_WIDTH,
+            // as it opens, then overlay the real panel at full AGENT_PANEL_WIDTH,
             // pinned to the right edge so it translates in as one rigid block.
             let row_with_gap = row_layout.push(Space::new().width(self.agent_config_width));
             let drawer_x = self.view_width() - self.agent_config_width;
             let drawer = pin(container(self.agent_config_panel(editor))
-                .width(INSPECTOR_WIDTH)
+                .width(AGENT_PANEL_WIDTH)
                 .height(Fill))
             .x(drawer_x)
             .y(0.0);
@@ -5283,6 +5416,28 @@ impl Notiz {
         } else {
             row_layout.into()
         };
+        // The Computer popup: the full, interactive browser over a dim backdrop.
+        let base: Element<'_, Message> =
+            if self.computer.expanded && self.computer.profile.is_some() {
+                let backdrop =
+                    mouse_area(container(Space::new()).width(Fill).height(Fill).style(|_| {
+                        theme::panel(
+                            Color::from_rgba(0.0, 0.0, 0.0, 0.55),
+                            Color::TRANSPARENT,
+                            0.0,
+                        )
+                    }))
+                    .on_press(Message::ComputerExpand(false));
+                let popup = container(self.computer_viewer())
+                    .width(Fill)
+                    .height(Fill)
+                    .center_x(Fill)
+                    .center_y(Fill)
+                    .padding(iced::padding::top(36).bottom(36).left(48).right(48));
+                stack![base, backdrop, opaque(popup)].into()
+            } else {
+                base
+            };
         if let Some(action) = &self.confirm {
             let backdrop =
                 mouse_area(container(Space::new()).width(Fill).height(Fill).style(|_| {
@@ -5951,7 +6106,6 @@ impl Notiz {
 
         container(column![
             top_bar,
-            self.computer_viewer(),
             scrollable(centered_log)
                 .id(chat_scroll_id())
                 .height(Fill)
@@ -5965,9 +6119,8 @@ impl Notiz {
         .into()
     }
 
-    /// The agent computer's live view, docked above the conversation: a slim
-    /// browser chrome (back, reload, address bar, Take control, hide) over the
-    /// streamed page. Empty when the viewer is closed.
+    /// The agent computer popup: a slim browser chrome (back, reload, address
+    /// bar, Take control, close) over the live, interactive page.
     fn computer_viewer(&self) -> Element<'_, Message> {
         let view = &self.computer;
         if view.profile.is_none() {
@@ -6021,7 +6174,11 @@ impl Notiz {
             chrome_button("\u{E149}", "Reload", Message::ComputerReload),
             container(address).width(Fill),
             control,
-            chrome_button("\u{E11B}", "Hide (keeps running)", Message::ComputerHide),
+            chrome_button(
+                "\u{E11B}",
+                "Close (keeps running)",
+                Message::ComputerExpand(false)
+            ),
         ]
         .spacing(6)
         .align_y(iced::Alignment::Center);
@@ -6108,16 +6265,14 @@ impl Notiz {
         } else {
             Space::new().height(0).into()
         };
-        container(
-            container(column![chrome, screen, hint].spacing(8))
-                .max_width(1100.0)
-                .width(Fill)
-                .height(Fill),
-        )
-        .center_x(Fill)
-        .height(iced::Length::FillPortion(2))
-        .padding(iced::padding::left(24).right(24).bottom(6))
-        .into()
+        // A large popup card over the agents area (opened from the drawer).
+        container(column![chrome, screen, hint].spacing(10))
+            .padding(14)
+            .max_width(1200.0)
+            .width(Fill)
+            .height(Fill)
+            .style(|_| theme::panel(SURFACE, BORDER, 16.0))
+            .into()
     }
 
     /// A live recording meter shown in the composer while the mic is capturing:
@@ -6967,7 +7122,6 @@ impl Notiz {
         );
 
         let mut body = column![
-            container(identity).padding(iced::padding::top(4).bottom(6)),
             section(
                 "Agent",
                 column![
@@ -7065,6 +7219,10 @@ impl Notiz {
         // Per-agent plugin access: only plugins that are enabled + connected
         // globally can be granted here. A link jumps to the Plugins settings.
         let ready = self.agent_config.ready_plugins();
+        let ready: Vec<String> = ready
+            .into_iter()
+            .filter(|id| id != plugins::COMPUTER_ID)
+            .collect();
         let plugins_body: Element<'a, Message> = if ready.is_empty() {
             button(
                 text("No plugins connected — open Plugins settings")
@@ -7157,113 +7315,12 @@ impl Notiz {
             section("Routines", routines_body)
         });
 
-        // The agent's Computer (only when the plugin is granted): status plus
-        // open/stop, and whether it shares logins with the other agents.
-        let computer_section: Option<Element<'a, Message>> = editor
-            .enabled_plugins
-            .iter()
-            .any(|id| id == plugins::COMPUTER_ID)
-            .then(|| {
-                let viewing = editor.id.is_some()
-                    && editor.id == self.chat_agent
-                    && self.computer.profile.is_some();
-                let (dot, status) = if viewing && self.computer.frame.is_some() {
-                    (SUCCESS, "Running")
-                } else if viewing && self.computer.error.is_none() {
-                    (INDIGO, "Starting…")
-                } else {
-                    (DIM, "Idle")
-                };
-                let page = if viewing && !self.computer.url.is_empty() {
-                    self.computer.url.clone()
-                } else {
-                    "Chromium · logins persist".to_owned()
-                };
-                let head = row![
-                    container(
-                        lucide_icon("\u{E0E8}")
-                            .size(16)
-                            .color(plugin_brand(plugins::COMPUTER_ID))
-                    )
-                    .center(32)
-                    .style(|_| theme::panel(
-                        SURFACE_ACTIVE,
-                        Color::TRANSPARENT,
-                        9.0
-                    )),
-                    column![
-                        row![
-                            text("Browser").size(14).color(TEXT),
-                            container(Space::new())
-                                .width(7)
-                                .height(7)
-                                .style(move |_| theme::panel(dot, Color::TRANSPARENT, 4.0)),
-                            text(status).size(12).color(DIM),
-                        ]
-                        .spacing(7)
-                        .align_y(iced::Alignment::Center),
-                        text(page)
-                            .size(12)
-                            .color(DIM)
-                            .wrapping(iced::widget::text::Wrapping::None),
-                    ]
-                    .spacing(2)
-                    .width(Fill)
-                    .clip(true),
-                ]
-                .spacing(10)
-                .align_y(iced::Alignment::Center);
-                let open = if viewing {
-                    button(text("Hide").size(13))
-                        .on_press(Message::ComputerHide)
-                        .padding([6, 14])
-                        .style(theme::ghost_button)
-                } else {
-                    button(text("Open").size(13))
-                        .on_press_maybe(
-                            (editor.id.is_some() && editor.id == self.chat_agent)
-                                .then_some(Message::ComputerOpen),
-                        )
-                        .padding([6, 14])
-                        .style(theme::ghost_button)
-                };
-                let buttons = row![
-                    open,
-                    button(text("Stop").size(13))
-                        .on_press(Message::ComputerStop)
-                        .padding([6, 14])
-                        .style(theme::ghost_button),
-                ]
-                .spacing(8);
-                section(
-                    "Computer",
-                    card(
-                        column![
-                            head,
-                            buttons,
-                            divider(),
-                            switch_row(
-                                "Private browser",
-                                "Own cookies and logins",
-                                editor.private_computer,
-                                Message::AgentEditorTogglePrivateComputer,
-                            ),
-                        ]
-                        .spacing(12)
-                        .into(),
-                    ),
-                )
-            });
-
         // Section order: identity/behaviour first, then memory + routines (the
         // "brain"), then tools, team, and appearance (faces/color) last.
         if let Some(routines_field) = routines_field {
             body = body.push(routines_field);
         }
         body = body.push(plugins_field);
-        if let Some(computer_section) = computer_section {
-            body = body.push(computer_section);
-        }
         body = body.push(team_field);
         body = body.push(section(
             "Appearance",
@@ -7274,21 +7331,313 @@ impl Notiz {
             body = body.push(text(error.clone()).size(13).color(DANGER));
         }
 
+        // GrokBot-style tabs under the identity: Details · Files · Computer.
+        let tab = |label: &'static str, value: AgentPanelTab| {
+            let active = self.agent_tab == value;
+            button(
+                text(label)
+                    .size(14)
+                    .font(if active { UI_FONT_MEDIUM } else { UI_FONT })
+                    .color(if active { TEXT } else { MUTED }),
+            )
+            .on_press(Message::AgentPanelTab(value))
+            .padding([6, 12])
+            .style(move |_theme, status| {
+                let hovered = matches!(status, button::Status::Hovered);
+                button::Style {
+                    background: (active || hovered).then_some(iced::Background::Color(if active {
+                        SURFACE_ACTIVE
+                    } else {
+                        theme::SURFACE_HOVER
+                    })),
+                    text_color: if active { TEXT } else { MUTED },
+                    border: iced::Border {
+                        radius: 9.0.into(),
+                        ..iced::Border::default()
+                    },
+                    ..button::Style::default()
+                }
+            })
+        };
+        let tabs = container(
+            row![
+                tab("Details", AgentPanelTab::Details),
+                tab("Files", AgentPanelTab::Files),
+                tab("Computer", AgentPanelTab::Computer),
+            ]
+            .spacing(4),
+        )
+        .center_x(Fill);
+
+        let content: Element<'a, Message> = match self.agent_tab {
+            AgentPanelTab::Details => body.into(),
+            AgentPanelTab::Files => self.agent_files_tab(editor),
+            AgentPanelTab::Computer => self.agent_computer_tab(editor),
+        };
+        // Save/Delete only make sense for the Details form.
+        let footer: Element<'a, Message> = if self.agent_tab == AgentPanelTab::Details {
+            actions.into()
+        } else {
+            Space::new().height(0).into()
+        };
+
         container(
             column![
                 close,
-                scrollable(container(body).padding(iced::padding::right(10).bottom(8)))
+                container(identity).padding(iced::padding::bottom(4)),
+                tabs,
+                scrollable(container(content).padding(iced::padding::top(6).right(10).bottom(8)))
                     .width(Fill)
                     .height(Fill)
                     .style(theme::scrollbar),
-                actions,
+                footer,
             ]
-            .spacing(10)
-            .padding(iced::padding::top(12).bottom(14).left(18).right(8)),
+            .spacing(12)
+            .padding(iced::padding::top(12).bottom(14).left(20).right(10)),
         )
-        .width(INSPECTOR_WIDTH)
+        .width(AGENT_PANEL_WIDTH)
         .height(Fill)
         .style(|_| theme::panel(SIDEBAR, BORDER, 0.0))
+        .into()
+    }
+
+    /// The drawer's Files tab: files this agent generated (`save_file`), newest
+    /// first; click one to open it with the system app.
+    fn agent_files_tab<'a>(&'a self, editor: &'a AgentEditor) -> Element<'a, Message> {
+        if editor.id.is_none() {
+            return text("Save the agent to give it a Files folder.")
+                .size(13)
+                .color(DIM)
+                .into();
+        }
+        if self.agent_files.is_empty() {
+            return container(
+                column![
+                    container(lucide_icon("\u{E247}").size(22).color(DIM))
+                        .center(48)
+                        .style(|_| theme::panel(theme::SURFACE_HOVER, BORDER, 14.0)),
+                    text("No files yet").size(14).color(TEXT),
+                    text("Files this agent creates for you show up here.")
+                        .size(13)
+                        .color(DIM)
+                        .align_x(iced::alignment::Horizontal::Center),
+                ]
+                .spacing(10)
+                .align_x(iced::Alignment::Center),
+            )
+            .center_x(Fill)
+            .padding(iced::padding::top(40))
+            .into();
+        }
+        let mut list = column![].spacing(2);
+        for file in &self.agent_files {
+            let when = file
+                .modified
+                .map(|at| format_chat_time(at.timestamp()))
+                .unwrap_or_default();
+            let meta = format!("{} · {when}", human_size(file.size));
+            let row = row![
+                container(lucide_icon(file_icon(&file.name)).size(15).color(MUTED))
+                    .center(32)
+                    .style(|_| theme::panel(theme::SURFACE_HOVER, Color::TRANSPARENT, 8.0)),
+                column![
+                    text(file.name.clone())
+                        .size(14)
+                        .color(TEXT)
+                        .wrapping(iced::widget::text::Wrapping::None),
+                    text(meta).size(12).color(DIM),
+                ]
+                .spacing(2)
+                .width(Fill)
+                .clip(true),
+            ]
+            .spacing(10)
+            .align_y(iced::Alignment::Center);
+            list = list.push(
+                button(row)
+                    .on_press(Message::OpenAgentFile(file.path.clone()))
+                    .width(Fill)
+                    .padding([8, 8])
+                    .style(theme::ghost_button),
+            );
+        }
+        list.into()
+    }
+
+    /// The drawer's Computer tab: an on/off switch, then a live thumbnail of
+    /// the agent's browser that opens the interactive popup on click.
+    fn agent_computer_tab<'a>(&'a self, editor: &'a AgentEditor) -> Element<'a, Message> {
+        let enabled = self.agent_has_computer();
+        let switch = row![
+            column![
+                text("Computer").size(15).font(UI_FONT_MEDIUM).color(TEXT),
+                text("A browser this agent can drive. You can watch it and take control.")
+                    .size(12)
+                    .color(DIM),
+            ]
+            .spacing(3)
+            .width(Fill),
+            toggler(enabled)
+                .on_toggle_maybe(
+                    editor
+                        .id
+                        .map(|_| Message::ToggleAgentComputer as fn(bool) -> Message)
+                )
+                .size(20),
+        ]
+        .spacing(12)
+        .align_y(iced::Alignment::Center);
+        if !enabled {
+            let hint = if editor.id.is_some() {
+                "Turn it on to let this agent browse the web, read pages and fill forms. \
+                 Sign-ins are saved between restarts."
+            } else {
+                "Save the agent first, then turn on its Computer."
+            };
+            return column![switch, text(hint).size(13).color(MUTED)]
+                .spacing(16)
+                .into();
+        }
+
+        let view = &self.computer;
+        let live = view.profile.is_some();
+        let (dot, status) = if live && view.frame.is_some() {
+            (SUCCESS, "Live")
+        } else if live && view.error.is_some() {
+            (DANGER, "Offline")
+        } else if live {
+            (INDIGO, "Starting…")
+        } else {
+            (DIM, "Paused")
+        };
+        // A 16:10 thumbnail of the live page; click → full popup.
+        let thumb_width = AGENT_PANEL_WIDTH - 30.0;
+        let thumb_height = thumb_width * 10.0 / 16.0;
+        let inner: Element<'a, Message> = match (&view.frame, &view.error) {
+            (_, Some(_)) => container(
+                column![
+                    text("Can't reach the computer").size(13).color(TEXT),
+                    button(text("Retry").size(13))
+                        .on_press(Message::ComputerRetry)
+                        .padding([5, 12])
+                        .style(theme::ghost_button),
+                ]
+                .spacing(8)
+                .align_x(iced::Alignment::Center),
+            )
+            .center(Fill)
+            .into(),
+            (Some(frame), None) => iced::widget::image(frame.clone())
+                .width(Fill)
+                .height(Fill)
+                .content_fit(iced::ContentFit::Cover)
+                .filter_method(iced::widget::image::FilterMethod::Linear)
+                .into(),
+            (None, None) => container(
+                text(if live { "Starting…" } else { "Paused" })
+                    .size(13)
+                    .color(DIM),
+            )
+            .center(Fill)
+            .into(),
+        };
+        let expand_badge = container(
+            row![
+                lucide_icon("\u{E113}").size(12).color(TEXT),
+                text("Open").size(12).color(TEXT),
+            ]
+            .spacing(5)
+            .align_y(iced::Alignment::Center),
+        )
+        .padding([4, 9])
+        .style(|_| {
+            theme::panel(
+                Color::from_rgba(0.0, 0.0, 0.0, 0.6),
+                Color::TRANSPARENT,
+                8.0,
+            )
+        });
+        let screen = stack![
+            inner,
+            container(expand_badge)
+                .width(Fill)
+                .height(Fill)
+                .align_right(Fill)
+                .align_bottom(Fill)
+                .padding(8),
+        ];
+        let thumbnail = mouse_area(
+            container(screen)
+                .width(thumb_width)
+                .height(thumb_height)
+                .clip(true)
+                .style(|_| theme::panel(Color::BLACK, BORDER, 12.0)),
+        )
+        .on_press(if live {
+            Message::ComputerExpand(true)
+        } else {
+            Message::ComputerOpen
+        })
+        .interaction(mouse::Interaction::Pointer);
+
+        let page = if view.url.is_empty() {
+            "about:blank".to_owned()
+        } else {
+            view.url.clone()
+        };
+        let caption = row![
+            container(Space::new())
+                .width(7)
+                .height(7)
+                .style(move |_| theme::panel(dot, Color::TRANSPARENT, 4.0)),
+            text(status).size(12).color(MUTED),
+            text(page)
+                .size(12)
+                .color(DIM)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .width(Fill),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center)
+        .clip(true);
+
+        let private = row![
+            column![
+                text("Private browser").size(14).color(TEXT),
+                text("Own cookies and logins, not shared with other agents")
+                    .size(12)
+                    .color(DIM),
+            ]
+            .spacing(2)
+            .width(Fill),
+            toggler(editor.private_computer)
+                .on_toggle(Message::AgentEditorTogglePrivateComputer)
+                .size(18),
+        ]
+        .spacing(10)
+        .align_y(iced::Alignment::Center);
+        let stop = button(
+            row![
+                lucide_icon("\u{E140}").size(13).color(MUTED),
+                text("Shut down browser").size(13).color(MUTED),
+            ]
+            .spacing(7)
+            .align_y(iced::Alignment::Center),
+        )
+        .on_press(Message::ComputerStop)
+        .padding([7, 12])
+        .style(theme::ghost_button);
+
+        column![
+            switch,
+            column![thumbnail, caption].spacing(8),
+            container(private)
+                .padding([12, 14])
+                .width(Fill)
+                .style(|_| theme::panel(theme::SURFACE_HOVER, BORDER, 12.0)),
+            stop,
+        ]
+        .spacing(16)
         .into()
     }
 
@@ -7745,6 +8094,10 @@ impl Notiz {
 
         let mut list = column![].spacing(10);
         for spec in plugins::builtin() {
+            // The Computer is switched on per agent (drawer tab), not here.
+            if spec.id == plugins::COMPUTER_ID {
+                continue;
+            }
             let state = self
                 .agent_config
                 .plugin(&spec.id)
@@ -10639,7 +10992,7 @@ impl Notiz {
             || (self.inspector_width - self.inspector_target).abs() > 0.5
             || {
                 let agent_target = if self.agent_config_open && self.agent_editor.is_some() {
-                    INSPECTOR_WIDTH
+                    AGENT_PANEL_WIDTH
                 } else {
                     0.0
                 };
@@ -10891,6 +11244,30 @@ fn shimmer_text<'a>(label: &str, anim: u32) -> Element<'a, Message> {
         line = line.push(text(word.to_owned()).size(13).color(color));
     }
     line.into()
+}
+
+/// "12 KB" / "1.4 MB" for the Files tab.
+fn human_size(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{} KB", bytes.div_ceil(1024)),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
+    }
+}
+
+/// A lucide glyph for a generated file, by extension.
+fn file_icon(name: &str) -> &'static str {
+    let ext = name
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => "\u{E0F6}", // image
+        "csv" | "xlsx" | "tsv" => "\u{E326}",                          // file-spreadsheet
+        "json" | "rs" | "py" | "js" | "ts" | "html" | "sh" => "\u{E0C3}", // file-code
+        _ => "\u{E0CC}",                                               // file-text
+    }
 }
 
 /// The chat's activity line for a Computer step ("Opening example.com…").

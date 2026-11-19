@@ -415,8 +415,12 @@ impl AgentConfig {
         crate::plugins::builtin()
             .into_iter()
             .filter(|spec| {
-                self.plugin(&spec.id)
-                    .is_some_and(|state| state.is_ready(spec))
+                // The Computer is not a global plugin: each agent switches it on
+                // in its own drawer, so it is always available to grant.
+                spec.id == crate::plugins::COMPUTER_ID
+                    || self
+                        .plugin(&spec.id)
+                        .is_some_and(|state| state.is_ready(spec))
             })
             .map(|spec| spec.id)
             .collect()
@@ -1004,6 +1008,15 @@ struct ModelEntry {
     id: String,
 }
 
+/// A file an agent generated (reports, exports, screenshots…).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentFile {
+    pub name: String,
+    pub path: PathBuf,
+    pub size: u64,
+    pub modified: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 /// Per-agent persistent memory, kept in a hidden vault folder so it never shows
 /// up among the user's notes but still lives alongside them (and syncs with
 /// whatever syncs the vault).
@@ -1038,6 +1051,56 @@ impl AgentMemoryStore {
 
     fn history_path(&self, agent: Uuid) -> PathBuf {
         self.agent_dir(agent).join("history.json")
+    }
+
+    /// Where the agent's generated files live (`<vault>/.agents/<id>/files`).
+    pub fn files_dir(&self, agent: Uuid) -> PathBuf {
+        self.agent_dir(agent).join("files")
+    }
+
+    /// The agent's generated files, newest first.
+    pub fn list_files(&self, agent: Uuid) -> Vec<AgentFile> {
+        let Ok(entries) = std::fs::read_dir(self.files_dir(agent)) else {
+            return Vec::new();
+        };
+        let mut files: Vec<AgentFile> = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let meta = entry.metadata().ok()?;
+                meta.is_file().then(|| AgentFile {
+                    name: entry.file_name().to_string_lossy().into_owned(),
+                    path: entry.path(),
+                    size: meta.len(),
+                    modified: meta
+                        .modified()
+                        .ok()
+                        .map(chrono::DateTime::<chrono::Utc>::from),
+                })
+            })
+            .collect();
+        files.sort_by(|a, b| b.modified.cmp(&a.modified).then(a.name.cmp(&b.name)));
+        files
+    }
+
+    /// Writes a generated file. The name is reduced to a single safe path
+    /// component, so an agent can never write outside its files folder.
+    pub fn save_file(&self, agent: Uuid, name: &str, content: &[u8]) -> AgentResult<PathBuf> {
+        let name: String = name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        let name = name.trim().trim_start_matches('.').trim();
+        if name.is_empty() {
+            return Err(AgentError::Config("a file needs a name".to_owned()));
+        }
+        let dir = self.files_dir(agent);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(name);
+        std::fs::write(&path, content)?;
+        Ok(path)
     }
 
     /// Reads the long-term memory note (empty string when absent).
@@ -1465,6 +1528,11 @@ pub fn tools_prompt(
         "- schedule_routine: save a recurring task you will run automatically on a schedule \
          (requires user approval)\n",
     );
+    // Generated files land in the agent's Files tab (runs immediately).
+    prompt.push_str(
+        "- save_file: save a file the user can open from your Files tab (reports, exports, \
+         CSV, Markdown…). args: {name, content}. Use it only when the user wants a file.\n",
+    );
     // Desktop notifications are always available and run immediately: the app
     // shows a system notification badged with this agent's face.
     prompt.push_str(
@@ -1703,6 +1771,21 @@ mod tests {
         assert!(make("http://127.0.0.1:8317/v1").is_local());
         assert!(!make("http://ai-server.netbird.driva.io:8317/v1").is_local());
         assert!(!make("https://openrouter.ai/api/v1").is_local());
+    }
+
+    #[test]
+    fn agent_files_stay_inside_the_files_folder() {
+        let dir = std::env::temp_dir().join(format!("notiz-agentfiles-{}", Uuid::new_v4()));
+        let store = AgentMemoryStore::at(&dir);
+        let agent = Uuid::new_v4();
+        assert!(store.list_files(agent).is_empty());
+        let path = store.save_file(agent, "../../escape.md", b"# hi").unwrap();
+        assert_eq!(path, store.files_dir(agent).join("escape.md"));
+        assert!(store.save_file(agent, "  ", b"x").is_err());
+        let files = store.list_files(agent);
+        assert_eq!(files.len(), 1);
+        assert_eq!((files[0].name.as_str(), files[0].size), ("escape.md", 4));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

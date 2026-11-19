@@ -228,7 +228,8 @@ async fn fetch_email(client: &reqwest::Client, access_token: &str) -> Option<Str
     info.email
 }
 
-fn open_browser(url: &str) {
+/// Opens a URL or local file with the desktop default handler.
+pub fn open_browser(url: &str) {
     #[cfg(target_os = "macos")]
     let program = "open";
     #[cfg(target_os = "windows")]
