@@ -487,6 +487,12 @@ enum Message {
     OpenAgentFile(std::path::PathBuf),
     ToggleAgentComputer(bool),
     ComputerExpand(bool),
+    /// A screencast frame finished decoding and can be shown without a blank.
+    ComputerFrameReady(
+        iced::widget::image::Handle,
+        Option<(u16, u16)>,
+        Option<iced::widget::image::Allocation>,
+    ),
     /// Show the agent computer for the open agent (starts it if needed).
     ComputerOpen,
     /// Hide the viewer (the browser keeps running).
@@ -827,7 +833,13 @@ struct ComputerView {
     profile: Option<String>,
     /// Bumped to restart the screencast subscription (retry/reconnect).
     session: u32,
+    /// The frame on screen. Only swapped once the next one is decoded and
+    /// uploaded (see `ComputerFrameReady`), so the view never blanks.
     frame: Option<iced::widget::image::Handle>,
+    /// Keeps the shown frame resident on the GPU.
+    frame_allocation: Option<iced::widget::image::Allocation>,
+    /// A frame being decoded; newer ones replace it (old ones are dropped).
+    frame_pending: Option<iced::advanced::image::Id>,
     /// Page size of the latest frame (pixels), for mapping clicks.
     frame_size: (f32, f32),
     url: String,
@@ -3344,10 +3356,15 @@ impl Notiz {
                         self.computer.error = None;
                     }
                     ViewEvent::Frame(bytes) => {
-                        if let Some((w, h)) = jpeg_size(&bytes) {
-                            self.computer.frame_size = (w as f32, h as f32);
-                        }
-                        self.computer.frame = Some(iced::widget::image::Handle::from_bytes(bytes));
+                        // Decode + upload off-screen first; showing an undecoded
+                        // handle draws nothing for a frame (the "flicker").
+                        let size = jpeg_size(&bytes);
+                        let handle = iced::widget::image::Handle::from_bytes(bytes);
+                        self.computer.frame_pending = Some(handle.id());
+                        let ready = handle.clone();
+                        return iced::widget::image::allocate(handle).map(move |result| {
+                            Message::ComputerFrameReady(ready.clone(), size, result.ok())
+                        });
                     }
                     ViewEvent::Url(url) => {
                         // The start page is internal: keep the address bar empty.
@@ -3367,6 +3384,21 @@ impl Notiz {
                         self.computer.input = None;
                         self.computer.error = Some(error);
                     }
+                }
+            }
+            Message::ComputerFrameReady(handle, size, allocation) => {
+                // Drop stale frames (a newer one is already decoding) and
+                // frames from a closed viewer.
+                if self.computer.frame_pending == Some(handle.id())
+                    && self.computer.profile.is_some()
+                    && let Some(allocation) = allocation
+                {
+                    if let Some((w, h)) = size {
+                        self.computer.frame_size = (w as f32, h as f32);
+                    }
+                    self.computer.frame = Some(handle);
+                    self.computer.frame_allocation = Some(allocation);
+                    self.computer.frame_pending = None;
                 }
             }
             Message::ComputerToggleControl => {

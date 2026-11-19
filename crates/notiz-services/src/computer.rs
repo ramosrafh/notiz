@@ -130,6 +130,97 @@ pub async fn is_running(profile: &str) -> bool {
         .is_ok_and(|out| out == "true")
 }
 
+/// The image's Chromium major version (e.g. "158"), cached; used so the
+/// desktop user agent matches the real engine (a mismatch is itself a tell).
+async fn chrome_major() -> String {
+    static MAJOR: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    MAJOR
+        .get_or_init(|| async {
+            docker(&[
+                "run",
+                "--rm",
+                "--entrypoint",
+                "/headless-shell/headless-shell",
+                IMAGE,
+                "--version",
+            ])
+            .await
+            .ok()
+            .and_then(|out| parse_chrome_major(&out))
+            .unwrap_or_else(|| "140".to_owned())
+        })
+        .await
+        .clone()
+}
+
+/// "Chromium 158.0.8127.37" → "158".
+fn parse_chrome_major(version: &str) -> Option<String> {
+    version
+        .split_whitespace()
+        .find_map(|word| word.split('.').next().filter(|m| m.parse::<u32>().is_ok()))
+        .map(str::to_owned)
+}
+
+/// A normal Linux desktop Chrome UA (Chrome reports a frozen `.0.0.0`).
+fn desktop_user_agent(major: &str) -> String {
+    format!(
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \
+         Chrome/{major}.0.0.0 Safari/537.36"
+    )
+}
+
+/// Runs in every page before its own scripts: removes the usual automation
+/// tells (webdriver flag, empty plugins, missing `chrome` object, headless
+/// permission quirk) so sites treat it like a regular browser.
+const DISGUISE_SCRIPT: &str = r#"(() => {
+  const def = (o, k, v) => { try { Object.defineProperty(o, k, { get: () => v, configurable: true }); } catch (_) {} };
+  def(Navigator.prototype, 'webdriver', undefined);
+  def(Navigator.prototype, 'languages', ['pt-BR', 'pt', 'en-US', 'en']);
+  def(Navigator.prototype, 'hardwareConcurrency', 8);
+  def(Navigator.prototype, 'deviceMemory', 8);
+  if (!window.chrome) { window.chrome = { runtime: {}, app: { isInstalled: false }, csi: () => ({}), loadTimes: () => ({}) }; }
+  // Only fake plugins when the engine has none (a native PluginArray is best).
+  if (!navigator.plugins.length) try {
+    const mime = { type: 'application/pdf', suffixes: 'pdf', description: 'Portable Document Format' };
+    const names = ['PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer', 'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'];
+    const plugins = names.map(name => ({ name, filename: 'internal-pdf-viewer', description: 'Portable Document Format', length: 1, 0: mime }));
+    plugins.item = i => plugins[i]; plugins.namedItem = n => plugins.find(p => p.name === n) || null; plugins.refresh = () => {};
+    plugins.forEach(p => Object.setPrototypeOf(p, Plugin.prototype));
+    Object.setPrototypeOf(mime, MimeType.prototype);
+    Object.setPrototypeOf(plugins, PluginArray.prototype);
+    def(Navigator.prototype, 'plugins', plugins);
+    const mimes = [mime]; mimes.item = i => mimes[i]; mimes.namedItem = () => mime;
+    Object.setPrototypeOf(mimes, MimeTypeArray.prototype);
+    def(Navigator.prototype, 'mimeTypes', mimes);
+  } catch (_) {}
+  try {
+    const query = navigator.permissions.query.bind(navigator.permissions);
+    navigator.permissions.query = p => p && p.name === 'notifications'
+      ? Promise.resolve({ state: Notification.permission, onchange: null }) : query(p);
+  } catch (_) {}
+  try {
+    const getParameter = WebGLRenderingContext.prototype.getParameter;
+    WebGLRenderingContext.prototype.getParameter = function (p) {
+      if (p === 37445) return 'Intel Inc.';
+      if (p === 37446) return 'Intel Iris OpenGL Engine';
+      return getParameter.call(this, p);
+    };
+  } catch (_) {}
+  try {
+    const major = (navigator.userAgent.match(/Chrome\/(\d+)/) || [])[1] || '140';
+    const brands = [{ brand: 'Chromium', version: major }, { brand: 'Google Chrome', version: major }, { brand: 'Not_A Brand', version: '24' }];
+    if (!navigator.userAgentData || !navigator.userAgentData.brands.length) {
+      def(Navigator.prototype, 'userAgentData', {
+        brands, mobile: false, platform: 'Linux',
+        getHighEntropyValues: async () => ({ brands, mobile: false, platform: 'Linux', architecture: 'x86', bitness: '64', model: '', platformVersion: '6.0.0', uaFullVersion: major + '.0.0.0', fullVersionList: brands }),
+        toJSON() { return { brands, mobile: false, platform: 'Linux' }; },
+      });
+    }
+  } catch (_) {}
+  def(window, 'outerWidth', window.innerWidth);
+  def(window, 'outerHeight', window.innerHeight + 85);
+})();"#;
+
 /// Starts (or reuses) the computer for `profile` and returns its CDP port.
 pub async fn ensure_running(profile: &str) -> AgentResult<u16> {
     let (name, port) = container_for(profile);
@@ -146,6 +237,8 @@ pub async fn ensure_running(profile: &str) -> AgentResult<u16> {
         let window = format!("--window-size={},{}", VIEWPORT.0, VIEWPORT.1);
         // The page clock (and sites) should use the user's timezone, not UTC.
         let tz = format!("TZ={}", host_timezone());
+        // No automation flag and a normal language list. (The image's entrypoint
+        // splits args on spaces, so the UA is set over CDP in `disguise`.)
         docker(&[
             "run",
             "-d",
@@ -168,6 +261,9 @@ pub async fn ensure_running(profile: &str) -> AgentResult<u16> {
             "--password-store=basic",
             "--restore-last-session",
             "--lang=pt-BR",
+            "--accept-lang=pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+            "--disable-blink-features=AutomationControlled",
+            "--hide-scrollbars",
             &window,
         ])
         .await?;
@@ -249,7 +345,9 @@ impl Session {
         let (ws, _) = tokio_tungstenite::connect_async(url)
             .await
             .map_err(|e| AgentError::Http(e.to_string()))?;
-        Ok(Self { ws, next: 1 })
+        let mut session = Self { ws, next: 1 };
+        session.disguise().await;
+        Ok(session)
     }
 
     async fn call(&mut self, method: &str, params: Value) -> AgentResult<Value> {
@@ -281,6 +379,50 @@ impl Session {
         tokio::time::timeout(Duration::from_secs(30), wait)
             .await
             .map_err(|_| err(format!("{method} timed out")))?
+    }
+
+    /// Applies the desktop-browser disguise to this page. `setUserAgentOverride`
+    /// also fixes the client hints (`Sec-CH-UA`, `navigator.userAgentData`),
+    /// which otherwise still say "HeadlessChrome". Best-effort: never fails.
+    async fn disguise(&mut self) {
+        let major = chrome_major().await;
+        let brands = json!([
+            { "brand": "Chromium", "version": major },
+            { "brand": "Google Chrome", "version": major },
+            { "brand": "Not_A Brand", "version": "24" },
+        ]);
+        let _ = self
+            .call(
+                "Network.setUserAgentOverride",
+                json!({
+                    "userAgent": desktop_user_agent(&major),
+                    "acceptLanguage": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+                    "platform": "Linux x86_64",
+                    "userAgentMetadata": {
+                        "brands": brands,
+                        "fullVersion": format!("{major}.0.0.0"),
+                        "platform": "Linux",
+                        "platformVersion": "6.0.0",
+                        "architecture": "x86",
+                        "model": "",
+                        "mobile": false,
+                    },
+                }),
+            )
+            .await;
+        // Page domain must be on for new-document scripts to register.
+        let _ = self.call("Page.enable", json!({})).await;
+        let _ = self
+            .call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": DISGUISE_SCRIPT }),
+            )
+            .await;
+        // …and to the page already open (the script above only runs on the
+        // next navigation).
+        let _ = self
+            .call("Runtime.evaluate", json!({ "expression": DISGUISE_SCRIPT }))
+            .await;
     }
 
     async fn eval(&mut self, expression: &str) -> AgentResult<Value> {
@@ -684,6 +826,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn user_agent_is_a_plain_desktop_chrome() {
+        assert_eq!(
+            parse_chrome_major("Chromium 158.0.8127.37").as_deref(),
+            Some("158")
+        );
+        assert_eq!(parse_chrome_major("garbage"), None);
+        let ua = desktop_user_agent("158");
+        assert!(ua.contains("Chrome/158.0.0.0") && !ua.contains("Headless"));
+    }
+
+    #[test]
     fn blank_tabs_get_the_start_page_and_it_is_recognised() {
         assert!(is_blank("about:blank") && is_blank("") && is_blank("chrome://newtab/"));
         assert!(!is_blank("https://example.com"));
@@ -731,6 +884,12 @@ mod tests {
         navigate(profile, START_PAGE_URL).await.unwrap();
         tokio::time::sleep(Duration::from_millis(600)).await;
         let mut session = Session::open(profile).await.unwrap();
+        // A navigation inside a disguised session (like the live viewer).
+        session
+            .call("Page.navigate", json!({ "url": START_PAGE_URL }))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
         let shown = session
             .eval("document.title + '|' + location.href.slice(0, 40) + '|' + (document.getElementById('t') || {}).textContent")
             .await
@@ -740,7 +899,43 @@ mod tests {
             shown.starts_with("Notiz Computer|") && shown.contains(':'),
             "{shown}"
         );
+        // No automation tells: desktop UA (no "Headless"), no webdriver flag,
+        // plugins present, client hints say Chrome.
+        let tells = session
+            .eval(
+                "JSON.stringify([navigator.userAgent, navigator.webdriver ?? null, \
+                 navigator.plugins.length, !!window.chrome, \
+                 (navigator.userAgentData?.brands || []).map(b => b.brand).join()])",
+            )
+            .await
+            .unwrap();
+        let tells = tells.as_str().unwrap_or_default().to_owned();
+        assert!(!tells.contains("Headless"), "{tells}");
+        assert!(
+            tells.contains("X11; Linux x86_64") && tells.contains("Google Chrome"),
+            "{tells}"
+        );
+        let parsed: (String, Option<bool>, u32, bool, String) =
+            serde_json::from_str(&tells).unwrap();
+        assert_eq!(
+            (parsed.1, parsed.2 > 0, parsed.3),
+            (None, true, true),
+            "{tells}"
+        );
         if let Ok(path) = std::env::var("NOTIZ_START_SHOT") {
+            std::fs::write(path, screenshot(profile).await.unwrap()).unwrap();
+        }
+        // Manual check against a public bot detector:
+        // NOTIZ_BOT_SHOT=/tmp/bot.png … -- --include-ignored
+        if let Ok(path) = std::env::var("NOTIZ_BOT_SHOT") {
+            session
+                .call(
+                    "Page.navigate",
+                    json!({ "url": "https://bot.sannysoft.com" }),
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
             std::fs::write(path, screenshot(profile).await.unwrap()).unwrap();
         }
         let page = run_tool(
