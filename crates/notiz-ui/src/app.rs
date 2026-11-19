@@ -399,6 +399,8 @@ enum Message {
     /// The chat log was scrolled; carries the relative vertical offset (0=top,
     /// 1=bottom) so streaming only auto-follows when the user is at the bottom.
     ChatScrolled(f32),
+    /// A frame was drawn while the chat still has to land on its latest message.
+    ChatSnapFrame,
     /// Reveal an older page of messages in the chat log (WhatsApp-style).
     ChatRevealOlder,
     ToggleNoteSearch,
@@ -728,6 +730,9 @@ struct Notiz {
     /// the user scrolls up, so streaming deltas stop yanking the view down, and
     /// back to true once they scroll near the bottom again.
     chat_at_bottom: bool,
+    /// Frames left to re-snap the chat to its newest message after it was
+    /// rebuilt (switching to Agents or to another agent).
+    chat_snap_frames: u8,
     /// Whether the app window has keyboard focus. A reply arriving while the
     /// window is unfocused stays unread even if its chat is open.
     window_focused: bool,
@@ -1107,14 +1112,33 @@ fn unread_dot<'a>(size: f32) -> Element<'a, Message> {
         .into()
 }
 
-/// If an assistant message is an alert (`[alert] Title` optionally followed by
-/// body lines), returns `(title, body)`. These render as a highlighted card so
-/// time-sensitive agenda/schedule changes stand out from ordinary prose.
-fn alert_content(message: &ChatMessage) -> Option<(String, String)> {
+/// What an agenda alert reports; picks the card colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlertKind {
+    /// `[alert]`: a moved/changed meeting (amber).
+    Change,
+    /// `[alert:new]`: a newly scheduled meeting (green).
+    New,
+    /// `[alert:cancel]`: a cancelled meeting (red).
+    Cancel,
+}
+
+/// If an assistant message is an alert (`[alert…] Title` optionally followed by
+/// body lines), returns `(kind, title, body)`. These render as a coloured card
+/// so time-sensitive agenda changes stand out from ordinary prose.
+fn alert_content(message: &ChatMessage) -> Option<(AlertKind, String, String)> {
     if message.role != ChatRole::Assistant {
         return None;
     }
-    let rest = message.content.trim_start().strip_prefix("[alert]")?.trim();
+    let content = message.content.trim_start();
+    let (kind, rest) = [
+        ("[alert:new]", AlertKind::New),
+        ("[alert:cancel]", AlertKind::Cancel),
+        ("[alert]", AlertKind::Change),
+    ]
+    .into_iter()
+    .find_map(|(marker, kind)| content.strip_prefix(marker).map(|rest| (kind, rest)))?;
+    let rest = rest.trim();
     let (title, body) = match rest.split_once('\n') {
         Some((title, body)) => (title.trim(), body.trim()),
         None => (rest, ""),
@@ -1122,7 +1146,7 @@ fn alert_content(message: &ChatMessage) -> Option<(String, String)> {
     if title.is_empty() && body.is_empty() {
         return None;
     }
-    Some((title.to_owned(), body.to_owned()))
+    Some((kind, title.to_owned(), body.to_owned()))
 }
 
 /// If a message is an inbound delegation in the teammate's own chat
@@ -1410,6 +1434,7 @@ impl Notiz {
                 chat_input: String::new(),
                 chat_sending: false,
                 chat_at_bottom: true,
+                chat_snap_frames: 0,
                 window_focused: true,
                 computer: ComputerView::default(),
                 agent_tab: AgentPanelTab::Details,
@@ -1467,7 +1492,7 @@ impl Notiz {
                     // The chat scrollable may not have existed when the startup
                     // snap ran; snap again now that the first frames are laid out.
                     self.chat_at_bottom = true;
-                    return scroll_chat_to_bottom();
+                    return self.land_chat_on_latest();
                 }
                 Err(error) => {
                     self.busy = false;
@@ -2484,6 +2509,10 @@ impl Notiz {
                     PaletteAction::OpenNote(id) => self.update(Message::OpenNote(id)),
                 };
             }
+            Message::ChatSnapFrame => {
+                self.chat_snap_frames = self.chat_snap_frames.saturating_sub(1);
+                return scroll_chat_to_bottom();
+            }
             Message::ChatScrolled(ratio) => {
                 // Treat "near the bottom" as pinned so a trailing line or the
                 // scrollbar's own rounding doesn't unpin mid-stream.
@@ -2700,9 +2729,15 @@ impl Notiz {
                 }
             }
             Message::SetAppView(view) => {
+                let entering = view == AppView::Agents && self.app_view != AppView::Agents;
                 self.app_view = view;
                 if view == AppView::Agents && self.chat_agent.is_none() {
                     self.chat_agent = self.agent_config.agents.first().map(|agent| agent.id);
+                }
+                if entering {
+                    // The chat scrollable is rebuilt (starting at the top) when
+                    // the Agents view comes back: land on the latest message.
+                    return self.land_chat_on_latest();
                 }
             }
             Message::SelectChatAgent(id) => {
@@ -2721,11 +2756,11 @@ impl Notiz {
                     let task = self.open_agent_editor(Some(id));
                     self.persist_agents();
                     // Opening an agent lands on its latest message.
-                    return Task::batch([task, scroll_chat_to_bottom()]);
+                    return Task::batch([task, self.land_chat_on_latest()]);
                 }
                 self.persist_agents();
                 if switched {
-                    return scroll_chat_to_bottom();
+                    return self.land_chat_on_latest();
                 }
             }
             Message::ToggleTeamFolder(team_id) => {
@@ -3994,14 +4029,11 @@ impl Notiz {
                     && notiz_services::agents::parse_tool_call(&m.content).is_none()
             })
             .map(|m| {
-                // An `[alert]` card previews as its title line, marker stripped.
-                let content = m
-                    .content
-                    .trim_start()
-                    .strip_prefix("[alert]")
-                    .map(str::trim)
-                    .unwrap_or(&m.content);
-                plain_preview(content)
+                // An alert card previews as its title line, marker stripped.
+                match alert_content(&m) {
+                    Some((_, title, _)) => plain_preview(&title),
+                    None => plain_preview(&m.content),
+                }
             })
             .unwrap_or_default()
     }
@@ -4103,6 +4135,15 @@ impl Notiz {
             .rev()
             .find(|message| message.role == ChatRole::User && !message.content.starts_with("[tool"))
             .is_some_and(|message| message.content.starts_with("[routine:"))
+    }
+
+    /// Jumps to the newest message of a chat that was just (re)built. The snap
+    /// is repeated on the next frame because a freshly created scrollable has
+    /// no layout yet (a single snap then lands on the oldest message).
+    fn land_chat_on_latest(&mut self) -> Task<Message> {
+        self.chat_at_bottom = true;
+        self.chat_snap_frames = 3;
+        scroll_chat_to_bottom()
     }
 
     /// Scrolls the chat to the bottom only when the view is pinned there,
@@ -6009,7 +6050,7 @@ impl Notiz {
             }
             // An `[alert] …` reply renders as a highlighted agenda/alert card
             // instead of an ordinary prose bubble, so schedule changes stand out.
-            if let Some((title, body)) = alert_content(message) {
+            if let Some((kind, title, body)) = alert_content(message) {
                 if let Some(at) = message.at {
                     let day = format_chat_day(at);
                     if last_day.as_deref() != Some(day.as_str()) {
@@ -6017,7 +6058,7 @@ impl Notiz {
                         last_day = Some(day);
                     }
                 }
-                log = log.push(self.alert_card(&title, &body, message.at));
+                log = log.push(self.alert_card(kind, &title, &body, message.at));
                 continue;
             }
             if is_internal_message(message) {
@@ -6344,8 +6385,19 @@ impl Notiz {
     /// A highlighted, left-accented card for an agent `[alert]` (agenda or
     /// schedule change). The amber tint alone marks it; it shows the title,
     /// optional detail lines, and an HH:MM caption.
-    fn alert_card(&self, title: &str, body: &str, at: Option<i64>) -> Element<'_, Message> {
-        let accent = Color::from_rgb8(0xF5, 0xA6, 0x23); // amber: attention, not error
+    fn alert_card(
+        &self,
+        kind: AlertKind,
+        title: &str,
+        body: &str,
+        at: Option<i64>,
+    ) -> Element<'_, Message> {
+        // Amber = changed, green = new, red = cancelled.
+        let accent = match kind {
+            AlertKind::Change => Color::from_rgb8(0xF5, 0xA6, 0x23),
+            AlertKind::New => Color::from_rgb8(0x3D, 0xD6, 0x8C),
+            AlertKind::Cancel => Color::from_rgb8(0xF2, 0x5C, 0x5C),
+        };
         // The title is a single line: drop stray `**`/`#` markers.
         let mut inner = column![text(plain_preview(title)).size(14).color(TEXT)].spacing(5);
         if !body.is_empty() {
@@ -6373,8 +6425,8 @@ impl Notiz {
                 .width(Fill)
                 .style(move |_| {
                     theme::panel(
-                        Color::from_rgba(0.96, 0.65, 0.14, 0.08),
-                        Color::from_rgba(0.96, 0.65, 0.14, 0.35),
+                        Color { a: 0.08, ..accent },
+                        Color { a: 0.35, ..accent },
                         12.0,
                     )
                 }),
@@ -11071,9 +11123,17 @@ impl Notiz {
         } else {
             Subscription::none()
         };
+        // A rebuilt chat has no layout on its first frame, so the snap to the
+        // newest message is repeated for a few frames.
+        let chat_snap = if self.chat_snap_frames > 0 {
+            iced::window::frames().map(|_| Message::ChatSnapFrame)
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
             autosave,
             animation,
+            chat_snap,
             computer,
             computer_keys,
             time::every(Duration::from_secs(3)).map(|_| Message::ExternalTick),
@@ -13226,14 +13286,31 @@ mod tests {
     fn alert_marker_splits_title_and_body_only_for_assistant() {
         // An assistant [alert] parses into (title, body) with the marker gone.
         let msg = ChatMessage::now(ChatRole::Assistant, "[alert] Weekly moved\n09:30 -> 11:30");
-        let (title, body) = alert_content(&msg).expect("assistant alert parses");
+        let (kind, title, body) = alert_content(&msg).expect("assistant alert parses");
+        assert_eq!(kind, AlertKind::Change);
         assert_eq!(title, "Weekly moved");
         assert_eq!(body, "09:30 -> 11:30");
         // Title-only alert yields an empty body, still a card.
         let only = ChatMessage::now(ChatRole::Assistant, "[alert] Standup cancelled");
         assert_eq!(
             alert_content(&only),
-            Some(("Standup cancelled".to_owned(), String::new()))
+            Some((
+                AlertKind::Change,
+                "Standup cancelled".to_owned(),
+                String::new()
+            ))
+        );
+        // New and cancelled meetings get their own (green / red) kinds.
+        let new = ChatMessage::now(ChatRole::Assistant, "[alert:new] 1:1 with Ana\nThu 10:00");
+        assert_eq!(alert_content(&new).map(|a| a.0), Some(AlertKind::New));
+        let gone = ChatMessage::now(ChatRole::Assistant, "[alert:cancel] Weekly cancelled");
+        assert_eq!(
+            alert_content(&gone),
+            Some((
+                AlertKind::Cancel,
+                "Weekly cancelled".to_owned(),
+                String::new()
+            ))
         );
         // A user turn that happens to start with the marker is never an alert.
         let user = ChatMessage::now(ChatRole::User, "[alert] not a card");
