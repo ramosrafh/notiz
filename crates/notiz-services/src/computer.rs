@@ -27,6 +27,41 @@ pub const SHARED_PROFILE: &str = "shared";
 /// Viewport of the agent's browser.
 pub const VIEWPORT: (u32, u32) = (1280, 800);
 
+/// The Computer's start page: a calm dark screen with a clock, shown instead of
+/// a blank white tab. Self-contained (`data:` URL), so it loads offline.
+pub const START_PAGE_URL: &str = "data:text/html;charset=utf-8,%3C!doctype html%3E%3Chtml%3E%3Chead%3E%3Ctitle%3ENotiz Computer%3C/title%3E%3Cstyle%3Ehtml,body%7Bmargin:0;height:100%25;background:radial-gradient(1200px 700px at 50%25 0%25,%23232838,%23101115);color:%23e8e9ee;font-family:Inter,system-ui,sans-serif;display:flex;align-items:center;justify-content:center%7D.c%7Btext-align:center%7D%23t%7Bfont-size:96px;font-weight:300;letter-spacing:-2px%7D%23d%7Bfont-size:20px;color:%23a3a7b5;margin-top:6px%7Dh1%7Bfont-size:22px;font-weight:500;margin:42px 0 8px%7Dp%7Bcolor:%238a8e9c;font-size:16px;margin:0%7D%3C/style%3E%3C/head%3E%3Cbody%3E%3Cdiv class=c%3E%3Cdiv id=t%3E%3C/div%3E%3Cdiv id=d%3E%3C/div%3E%3Ch1%3ENotiz Computer%3C/h1%3E%3Cp%3EAsk your agent to open a site, or type an address above.%3C/p%3E%3C/div%3E%3Cscript%3Efunction u()%7Bvar n=new Date();t.textContent=n.toLocaleTimeString(%5B%5D,%7Bhour:'2-digit',minute:'2-digit',hour12:false%7D);d.textContent=n.toLocaleDateString(%5B%5D,%7Bweekday:'long',day:'numeric',month:'long'%7D)%7Du();setInterval(u,1000)%3C/script%3E%3C/body%3E%3C/html%3E";
+
+/// The host IANA timezone (from `$TZ` or the `/etc/localtime` link), else UTC.
+fn host_timezone() -> String {
+    if let Ok(tz) = std::env::var("TZ")
+        && !tz.is_empty()
+    {
+        return tz.trim_start_matches(':').to_owned();
+    }
+    std::fs::read_link("/etc/localtime")
+        .ok()
+        .and_then(|link| {
+            let link = link.to_string_lossy().into_owned();
+            link.split_once("zoneinfo/")
+                .map(|(_, zone)| zone.to_owned())
+        })
+        .unwrap_or_else(|| "UTC".to_owned())
+}
+
+/// Whether `url` is an empty tab (about:blank / new-tab), i.e. nothing to show.
+pub fn is_blank(url: &str) -> bool {
+    url.is_empty()
+        || url == "about:blank"
+        || url.starts_with("chrome://newtab")
+        || url.starts_with("chrome://new-tab-page")
+}
+
+/// Whether `url` is the Notiz start page (displayed as an empty address bar).
+pub fn is_start_page(url: &str) -> bool {
+    url.starts_with("data:text/html") && url.contains("Notiz%20Computer")
+        || url.starts_with("data:text/html") && url.contains("Notiz Computer")
+}
+
 type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -109,6 +144,8 @@ pub async fn ensure_running(profile: &str) -> AgentResult<u16> {
         let publish = format!("127.0.0.1:{port}:9222");
         let volume = format!("{}:/profile", dir.display());
         let window = format!("--window-size={},{}", VIEWPORT.0, VIEWPORT.1);
+        // The page clock (and sites) should use the user's timezone, not UTC.
+        let tz = format!("TZ={}", host_timezone());
         docker(&[
             "run",
             "-d",
@@ -119,6 +156,8 @@ pub async fn ensure_running(profile: &str) -> AgentResult<u16> {
             &uid,
             "-e",
             "HOME=/tmp",
+            "-e",
+            &tz,
             "--shm-size=512m",
             "-p",
             &publish,
@@ -498,6 +537,25 @@ pub fn screencast(profile: String) -> impl futures::Stream<Item = ViewEvent> {
             "maxWidth": VIEWPORT.0, "maxHeight": VIEWPORT.1, "everyNthFrame": 1,
         });
         let _ = session.call("Page.enable", json!({})).await;
+        // A fresh browser sits on about:blank (a white void): show the Notiz
+        // start page instead. Real pages (restored sessions) are left alone.
+        if let Ok(href) = session.eval("location.href").await
+            && is_blank(href.as_str().unwrap_or_default())
+        {
+            let _ = session
+                .call("Page.navigate", json!({ "url": START_PAGE_URL }))
+                .await;
+        }
+        let _ = out
+            .send(ViewEvent::Url(
+                session
+                    .eval("location.href")
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default(),
+            ))
+            .await;
         if let Err(error) = session.call("Page.startScreencast", start).await {
             let _ = out.send(ViewEvent::Error(error.to_string())).await;
             return;
@@ -597,7 +655,7 @@ fn input_commands(input: Input) -> Vec<(&'static str, Value)> {
 /// Normalizes what the user typed in the viewer's address bar.
 pub fn normalize_url(input: &str) -> String {
     let input = input.trim();
-    if input.contains("://") {
+    if input.contains("://") || input.starts_with("data:") || input.starts_with("about:") {
         input.to_owned()
     } else if input.contains('.') && !input.contains(' ') {
         format!("https://{input}")
@@ -624,6 +682,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blank_tabs_get_the_start_page_and_it_is_recognised() {
+        assert!(is_blank("about:blank") && is_blank("") && is_blank("chrome://newtab/"));
+        assert!(!is_blank("https://example.com"));
+        assert!(is_start_page(START_PAGE_URL));
+        assert!(!is_start_page("https://example.com"));
+        // Every byte is URL-safe, so Chromium loads it as written.
+        assert!(!START_PAGE_URL.contains(['#', '"', '\n']));
+    }
 
     #[test]
     fn profiles_map_to_stable_local_containers() {
@@ -658,6 +726,23 @@ mod tests {
     #[ignore]
     async fn live_open_read_and_stop() {
         let profile = "itest";
+        // The start page renders (its clock script runs) in the real browser.
+        ensure_running(profile).await.unwrap();
+        navigate(profile, START_PAGE_URL).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let mut session = Session::open(profile).await.unwrap();
+        let shown = session
+            .eval("document.title + '|' + location.href.slice(0, 40) + '|' + (document.getElementById('t') || {}).textContent")
+            .await
+            .unwrap();
+        let shown = shown.as_str().unwrap_or_default().to_owned();
+        assert!(
+            shown.starts_with("Notiz Computer|") && shown.contains(':'),
+            "{shown}"
+        );
+        if let Ok(path) = std::env::var("NOTIZ_START_SHOT") {
+            std::fs::write(path, screenshot(profile).await.unwrap()).unwrap();
+        }
         let page = run_tool(
             profile,
             ToolCall {

@@ -593,6 +593,7 @@ enum SourceField {
 enum AgentPanelTab {
     #[default]
     Details,
+    Specs,
     Files,
     Computer,
 }
@@ -3349,6 +3350,14 @@ impl Notiz {
                         self.computer.frame = Some(iced::widget::image::Handle::from_bytes(bytes));
                     }
                     ViewEvent::Url(url) => {
+                        // The start page is internal: keep the address bar empty.
+                        let url = if notiz_services::computer::is_start_page(&url)
+                            || notiz_services::computer::is_blank(&url)
+                        {
+                            String::new()
+                        } else {
+                            url
+                        };
                         if self.computer.url_input == self.computer.url {
                             self.computer.url_input = url.clone();
                         }
@@ -7121,19 +7130,19 @@ impl Notiz {
             .into(),
         );
 
-        let mut body = column![
+        // Details: who the agent is and what it does (name, routines, plugins,
+        // team, look). Specs: how it thinks (source, model, instructions, memory).
+        let mut body = column![section(
+            "Name",
+            text_field(&editor.name, "My assistant", AgentField::Name).into()
+        )]
+        .spacing(22);
+        let specs = column![
             section(
-                "Agent",
-                column![
-                    field(
-                        "Name",
-                        text_field(&editor.name, "My assistant", AgentField::Name).into()
-                    ),
-                    field("Source", source),
-                    field("Model", model_row.into()),
-                ]
-                .spacing(12)
-                .into()
+                "Model",
+                column![field("Source", source), field("Model", model_row.into())]
+                    .spacing(12)
+                    .into()
             ),
             section("Instructions", role_editor.into()),
             section("Memory", memory_card),
@@ -7331,7 +7340,7 @@ impl Notiz {
             body = body.push(text(error.clone()).size(13).color(DANGER));
         }
 
-        // GrokBot-style tabs under the identity: Details · Files · Computer.
+        // GrokBot-style tabs under the identity: Details · Specs · Files · Computer.
         let tab = |label: &'static str, value: AgentPanelTab| {
             let active = self.agent_tab == value;
             button(
@@ -7341,7 +7350,7 @@ impl Notiz {
                     .color(if active { TEXT } else { MUTED }),
             )
             .on_press(Message::AgentPanelTab(value))
-            .padding([6, 12])
+            .padding([6, 10])
             .style(move |_theme, status| {
                 let hovered = matches!(status, button::Status::Hovered);
                 button::Style {
@@ -7362,6 +7371,7 @@ impl Notiz {
         let tabs = container(
             row![
                 tab("Details", AgentPanelTab::Details),
+                tab("Specs", AgentPanelTab::Specs),
                 tab("Files", AgentPanelTab::Files),
                 tab("Computer", AgentPanelTab::Computer),
             ]
@@ -7371,11 +7381,15 @@ impl Notiz {
 
         let content: Element<'a, Message> = match self.agent_tab {
             AgentPanelTab::Details => body.into(),
+            AgentPanelTab::Specs => specs.into(),
             AgentPanelTab::Files => self.agent_files_tab(editor),
             AgentPanelTab::Computer => self.agent_computer_tab(editor),
         };
-        // Save/Delete only make sense for the Details form.
-        let footer: Element<'a, Message> = if self.agent_tab == AgentPanelTab::Details {
+        // Save/Delete belong to the editable forms (Details and Specs).
+        let footer: Element<'a, Message> = if matches!(
+            self.agent_tab,
+            AgentPanelTab::Details | AgentPanelTab::Specs
+        ) {
             actions.into()
         } else {
             Space::new().height(0).into()
@@ -7581,7 +7595,7 @@ impl Notiz {
         .interaction(mouse::Interaction::Pointer);
 
         let page = if view.url.is_empty() {
-            "about:blank".to_owned()
+            "Start page".to_owned()
         } else {
             view.url.clone()
         };
