@@ -8512,27 +8512,36 @@ impl Notiz {
         let notes = {
             let active = self.app_view == AppView::Notes;
             button(
-                row![lucide_icon("\u{E0CC}").size(13), text("Notes").size(13)]
-                    .spacing(6)
-                    .align_y(iced::Alignment::Center),
+                row![
+                    lucide_icon("\u{E0CC}")
+                        .size(14)
+                        .color(if active { TEXT } else { MUTED }),
+                    text("Notes").size(13)
+                ]
+                .spacing(6)
+                .align_y(iced::Alignment::Center),
             )
             .on_press(Message::SetAppView(AppView::Notes))
             .padding([5, 10])
-            .style(move |_theme, _status| theme::segment_button(active))
+            .style(move |_theme, status| theme::view_segment(active, status))
         };
         let active = self.app_view == AppView::Agents;
-        // The Agents tab wears the lead agent's face, so the toggle reflects who
-        // is in charge.
+        // The Agents tab wears the lead agent's face (in its own colour, on a
+        // neutral chip so it never blends in), so the toggle shows who is in
+        // charge.
         let agents_icon: Element<'_, Message> = match self.agent_config.primary() {
             Some(agent) => container(agent_face::face(
                 agent_face::seed_from(&agent.icon),
                 agent_color(&agent.color),
-                16.0,
+                18.0,
             ))
-            .width(16)
-            .height(16)
+            .width(18)
+            .height(18)
             .into(),
-            None => lucide_icon("\u{E125}").size(13).into(),
+            None => lucide_icon("\u{E125}")
+                .size(14)
+                .color(if active { TEXT } else { MUTED })
+                .into(),
         };
         // While in Notes, a dot on the Agents tab flags unread agent replies.
         let any_unread = !active
@@ -8549,8 +8558,8 @@ impl Notiz {
         }
         let agents = button(agents_label)
             .on_press(Message::SetAppView(AppView::Agents))
-            .padding([5, 10])
-            .style(move |_theme, _status| theme::segment_button(active));
+            .padding([4, 10])
+            .style(move |_theme, status| theme::view_segment(active, status));
         container(row![agents, notes].spacing(3))
             .padding(3)
             .style(|_| theme::panel(SURFACE, Color::TRANSPARENT, 10.0))

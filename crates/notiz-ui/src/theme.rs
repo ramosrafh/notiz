@@ -220,6 +220,27 @@ pub fn palette_item(active: bool, status: button::Status) -> button::Style {
 
 /// One segment of a Notes/Agents toggle: active reads as a solid indigo pill,
 /// inactive stays quiet and only brightens on hover.
+/// The Agents/Notes switch: a neutral raised chip for the active side (never
+/// the accent colour, which would swallow an indigo agent face), plain muted
+/// text for the other, lifting on hover.
+pub fn view_segment(active: bool, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered);
+    button::Style {
+        background: (active || hovered).then_some(Background::Color(if active {
+            SURFACE_ACTIVE
+        } else {
+            SURFACE_HOVER
+        })),
+        text_color: if active || hovered { TEXT } else { MUTED },
+        border: Border {
+            radius: 8.0.into(),
+            ..Border::default()
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
 pub fn segment_button(active: bool) -> button::Style {
     button::Style {
         background: Some(Background::Color(if active { INDIGO } else { SURFACE })),
