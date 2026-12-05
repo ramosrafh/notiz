@@ -634,6 +634,8 @@ pub async fn complete(
         .ok_or(AgentError::MalformedResponse)
 }
 
+const STREAM_IDLE_TIMEOUT_SECS: u64 = 35;
+
 /// One event from a streaming completion. The UI appends every [`Delta`] to the
 /// in-flight bubble, then applies the final [`Completion`] (text + usage) when
 /// [`Done`] arrives. [`Failed`] mirrors the error `complete` would have returned.
@@ -731,7 +733,12 @@ async fn open_stream(
     model: String,
     messages: Vec<ChatMessage>,
 ) -> AgentResult<reqwest::Response> {
-    let client = http_client(std::time::Duration::from_secs(180))?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(std::time::Duration::from_secs(STREAM_IDLE_TIMEOUT_SECS))
+        .timeout(std::time::Duration::from_secs(180))
+        .build()
+        .map_err(|error| AgentError::Http(error.to_string()))?;
     let wire: Vec<WireMessage> = messages
         .iter()
         .map(|message| WireMessage {
@@ -750,19 +757,66 @@ async fn open_stream(
     if let Some(token) = provider.credential.resolve()? {
         request = request.bearer_auth(token);
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|error| AgentError::Http(error.to_string()))?;
+    let response = request.send().await.map_err(|error| {
+        AgentError::Http(stream_transport_error(
+            &error,
+            "waiting for response headers",
+        ))
+    })?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let body = tokio::time::timeout(std::time::Duration::from_secs(10), response.text())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
         return Err(AgentError::Api {
             status: status.as_u16(),
-            body,
+            body: stream_rejection(&model, &body),
         });
     }
     Ok(response)
+}
+
+/// Turns a gateway rejection into an actionable message. A model the gateway
+/// no longer serves is routed to a fallback without credentials
+/// (`auth_not_found`), which otherwise reads like an outage.
+fn stream_rejection(model: &str, body: &str) -> String {
+    let message = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer("/error/message")
+                .and_then(|message| message.as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| body.trim().chars().take(300).collect());
+    let lower = message.to_lowercase();
+    if lower.contains("auth_not_found")
+        || lower.contains("model_not_found")
+        || lower.contains("unknown model")
+        || lower.contains("model not found")
+    {
+        format!(
+            "the model “{model}” is not available on this source anymore — choose another model in the agent's Specs"
+        )
+    } else if message.is_empty() {
+        "the provider rejected the streaming request".to_owned()
+    } else {
+        message
+    }
+}
+
+fn stream_transport_error(error: &reqwest::Error, phase: &str) -> String {
+    if error.is_connect() && error.is_timeout() {
+        "connecting to the model provider timed out".to_owned()
+    } else if error.is_connect() {
+        "could not connect to the model provider".to_owned()
+    } else if error.is_timeout() {
+        format!("model request timed out while {phase}")
+    } else {
+        format!("connection to the model provider failed while {phase}")
+    }
 }
 
 /// Owns the running stream, emitting the next user-visible event. It first
@@ -789,9 +843,14 @@ async fn pump_stream(mut running: RunningStream) -> Option<(StreamEvent, StreamS
             DrainResult::NeedMore => {}
         }
         // 2) No full event buffered; pull the next network chunk.
-        match running.response.chunk().await {
-            Ok(Some(bytes)) => running.buffer.push_str(&String::from_utf8_lossy(&bytes)),
-            Ok(None) => {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(STREAM_IDLE_TIMEOUT_SECS),
+            running.response.chunk(),
+        )
+        .await
+        {
+            Ok(Ok(Some(bytes))) => running.buffer.push_str(&String::from_utf8_lossy(&bytes)),
+            Ok(Ok(None)) => {
                 // Connection ended without an explicit [DONE]; finish with what
                 // we have so the caller still gets the text and usage.
                 let completion = Completion {
@@ -800,9 +859,20 @@ async fn pump_stream(mut running: RunningStream) -> Option<(StreamEvent, StreamS
                 };
                 return Some((StreamEvent::Done(completion), StreamState::End));
             }
-            Err(error) => {
+            Ok(Err(error)) => {
                 return Some((
-                    StreamEvent::Failed(AgentError::Http(error.to_string()).to_string()),
+                    StreamEvent::Failed(stream_transport_error(
+                        &error,
+                        "reading the response stream",
+                    )),
+                    StreamState::End,
+                ));
+            }
+            Err(_) => {
+                return Some((
+                    StreamEvent::Failed(format!(
+                        "model stream timed out after {STREAM_IDLE_TIMEOUT_SECS}s without data"
+                    )),
                     StreamState::End,
                 ));
             }
@@ -1277,7 +1347,11 @@ fn first_json_object(s: &str) -> Option<&str> {
 /// The chat shows this line so the user sees progress while tools run.
 pub fn tool_call_preamble(reply: &str) -> Option<&str> {
     parse_tool_call(reply)?;
-    let before = &reply[..reply.find('{')?];
+    let cut = match (xml_tool_call_start(reply), reply.find('{')) {
+        (Some(xml), Some(json)) => xml.min(json),
+        (xml, json) => xml.or(json)?,
+    };
+    let before = &reply[..cut];
     let before = before.trim_end();
     // Drop an opening code fence the JSON was wrapped in.
     let before = before
@@ -1299,6 +1373,13 @@ pub fn visible_stream_text(text: &str) -> &str {
         let rest = &text[pos + ch.len_utf8()..];
         let cut = match ch {
             '{' => is_prefix_or_start(rest, "\"tool\""),
+            // Native XML tool syntax (or a still-arriving prefix of it).
+            '<' => {
+                ["invoke ", "function_calls>"]
+                    .iter()
+                    .any(|tag| rest.starts_with(tag) || (!rest.is_empty() && tag.starts_with(rest)))
+                    || rest.is_empty()
+            }
             '`' if text[pos..].starts_with("```") => {
                 let raw = &text[pos + 3..];
                 // Only a fence that opens a JSON block (```json / ```{), or
@@ -1432,6 +1513,12 @@ fn valid_address(value: &str) -> Option<&str> {
 /// prose so normal replies are untouched.
 pub fn parse_tool_call(reply: &str) -> Option<ToolCall> {
     let trimmed = reply.trim();
+    // Claude models sometimes fall back to their native XML tool syntax
+    // (`<invoke name=".."><parameter name="..">..</parameter></invoke>`)
+    // instead of the JSON protocol. Treat it as the same call.
+    if let Some(call) = parse_xml_tool_call(trimmed) {
+        return Some(call);
+    }
     // Take the first balanced {...} object. Using the first complete object
     // (rather than first '{' to last '}') tolerates a model that duplicates the
     // JSON — a failure we've seen — where `{..}{..}` would otherwise be invalid.
@@ -1465,6 +1552,59 @@ pub fn parse_tool_call(reply: &str) -> Option<ToolCall> {
     })
 }
 
+/// Byte offset where an XML-style tool call starts (`<invoke` or a
+/// `<function_calls>` wrapper), if the reply contains one.
+fn xml_tool_call_start(reply: &str) -> Option<usize> {
+    let invoke = reply.find("<invoke ")?;
+    Some(reply[..invoke].rfind("<function_calls>").unwrap_or(invoke))
+}
+
+/// Parses the first `<invoke name="tool">…</invoke>` block. Only the first
+/// call is used, mirroring the JSON path (models sometimes duplicate it).
+fn parse_xml_tool_call(reply: &str) -> Option<ToolCall> {
+    let start = reply.find("<invoke ")?;
+    let block = &reply[start..];
+    let block = &block[..block.find("</invoke>")?];
+    let (open, mut body) = block.split_once('>')?;
+    let tool = xml_attr(open, "name")?.trim().to_owned();
+    if tool.is_empty() {
+        return None;
+    }
+    let mut account = None;
+    let mut args = std::collections::BTreeMap::new();
+    while let Some(pos) = body.find("<parameter ") {
+        let rest = &body[pos..];
+        let (open, rest) = rest.split_once('>')?;
+        let end = rest.find("</parameter>")?;
+        let key = xml_attr(open, "name")?.to_owned();
+        let value = xml_unescape(rest[..end].trim());
+        if key == "account" {
+            account = Some(value).filter(|value| !value.is_empty());
+        } else {
+            args.insert(key, value);
+        }
+        body = &rest[end + "</parameter>".len()..];
+    }
+    Some(ToolCall {
+        tool,
+        account,
+        args,
+    })
+}
+
+fn xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let rest = &tag[tag.find(&format!("{name}=\""))? + name.len() + 2..];
+    Some(&rest[..rest.find('"')?])
+}
+
+fn xml_unescape(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
 /// Builds the "# Tools" section injected into the system prompt, describing the
 /// tools available to this agent and the JSON protocol to call them. `accounts`
 /// are the connected account labels the model can target. `routines` are the
@@ -1482,7 +1622,9 @@ pub fn tools_prompt(
          You may put ONE short sentence in the user's language before the JSON telling them \
          what you are about to do (e.g. \"Vou procurar o último e-mail da Xverum.\"), and when \
          you chain several tools you may share a brief interim finding the same way. Nothing \
-         after the JSON. Skip that sentence when running a [routine:] prompt.\n\
+         after the JSON. Skip that sentence when running a [routine:] prompt. If you say you \
+         will check or do something with a tool, include the actual tool call in that same reply. \
+         A final text reply means the run is over; never imply work will continue after it.\n\
          After a tool runs you receive its result; then reply to the user in plain language. \
          Call a tool only when it is actually needed. When the user asks for data a tool below \
          can fetch (email, calendar, tasks, notes), CALL the tool — do not claim you lack \
@@ -1583,12 +1725,18 @@ pub fn tools_prompt(
              read_email): it is sent inside the same Gmail thread; to/subject may then be left \
              empty (they default to the original sender and \"Re: <subject>\"). cc is optional. \
              Answer what the email actually says (questions, requests, tone), after reading it \
-             in full. list_events{max,days_back} \
-             (days_back looks that many days into the past, default 7, for finished meetings), \
-             read_notes{doc_id} (reads a meeting's attached notes doc; use the doc_id shown \
+             in full. list_events{max,days_back,query} \
+             (days_back looks that many days into the past, default 7, for finished meetings; \
+             query filters by title or attendee, e.g. 'Kauan' — use it to find one call), \
+             read_notes{doc_id} (reads a meeting's attached notes doc, e.g. 'Anotações do \
+             Gemini'/'Notes by Gemini' — never the Recording; for a past call use \
+             list_events with days_back, then read_notes; use the doc_id shown \
              by list_events), create_event{summary,start,end} (RFC3339 times). \
              list_spaces{} (ClickUp: lists workspaces/spaces/folders/lists with their ids — \
-             call this first to discover a list_id or task_id), list_tasks{list_id,max}, \
+             call this first to discover a list_id or task_id), list_tasks{list_id,max} \
+             (list_id may be a ClickUp URL like .../v/li/<id>; each task shows status, \
+             assignees, tags and dates — filter those yourself to answer 'mine', a team \
+             or a date; never say you lack access before calling it), \
              search_tasks{query,max}, read_task{task_id}, create_task{list_id,name,description}, \
              comment_task{task_id,text}.\n",
         );
@@ -1622,6 +1770,39 @@ pub fn tools_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xml_tool_calls_parse_like_json_and_stay_hidden() {
+        let call = "<invoke name=\"search_email\">\n<parameter name=\"account\">rafael@driva.com.br</parameter>\n<parameter name=\"query\">from:coresignal.com &amp; x</parameter>\n<parameter name=\"max\">30</parameter>\n</invoke>";
+        let reply = format!("Vou buscar os e-mails.\n\n{call}\n\n{call}");
+        let parsed = parse_tool_call(&reply).expect("xml call");
+        assert_eq!(parsed.tool, "search_email");
+        assert_eq!(parsed.account.as_deref(), Some("rafael@driva.com.br"));
+        assert_eq!(parsed.arg("query"), "from:coresignal.com & x");
+        assert_eq!(parsed.arg("max"), "30");
+        assert_eq!(tool_call_preamble(&reply), Some("Vou buscar os e-mails."));
+        assert_eq!(
+            visible_stream_text("Vou buscar.\n<inv").trim(),
+            "Vou buscar."
+        );
+        assert_eq!(visible_stream_text("a < b"), "a < b");
+    }
+
+    #[test]
+    fn stream_rejection_explains_unavailable_models() {
+        let body = r#"{"error":{"message":"auth_not_found: no auth candidates (providers=codex, model=recife/x)"}}"#;
+        let message = stream_rejection("americana/claude-sonnet-5-5", body);
+        assert!(message.contains("americana/claude-sonnet-5-5"));
+        assert!(message.contains("not available"));
+        assert_eq!(
+            stream_rejection("m", r#"{"error":{"message":"rate limited"}}"#),
+            "rate limited"
+        );
+        assert_eq!(
+            stream_rejection("m", ""),
+            "the provider rejected the streaming request"
+        );
+    }
 
     #[test]
     fn sse_parser_skips_ping_comments_and_coalesces_deltas() {

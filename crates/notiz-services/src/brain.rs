@@ -34,6 +34,7 @@ pub fn run_tool(services: &AppServices, call: &ToolCall) -> String {
             call.arg("all"),
         ),
         "set_tags" => set_tags(services, resolve_ref(call), call.arg("tags")),
+        "move_note" => move_note(services, resolve_ref(call), call.arg("folder")),
         "remember" => remember(services, call.arg("text"), call.arg("tags")),
         "recall" => recall(services, call.arg("query"), call.arg("tag")),
         "forget_memory" => forget_memory(services, call.arg("id")),
@@ -325,6 +326,30 @@ fn set_tags(services: &AppServices, reference: &str, tags: &str) -> String {
     }
 }
 
+/// Moves a note to another folder (created if missing). The note keeps its id,
+/// so links and the graph stay intact; nothing is copied.
+fn move_note(services: &AppServices, reference: &str, folder: &str) -> String {
+    let Some(id) = find_note(services, reference) else {
+        return format!("Brain: no note found for \"{reference}\".");
+    };
+    let folder = folder.trim().trim_matches('/');
+    let folder = if folder.eq_ignore_ascii_case("root") {
+        ""
+    } else {
+        folder
+    };
+    match services.move_note(id, folder) {
+        Ok(result) => {
+            let note = result.context.note;
+            format!(
+                "Moved \"{}\" to {} (id: {}).",
+                note.title, note.relative_path, note.id
+            )
+        }
+        Err(error) => format!("Brain error: could not move the note: {error}"),
+    }
+}
+
 fn append_note(services: &AppServices, reference: &str, text: &str) -> String {
     let text = text.trim_end();
     if text.is_empty() {
@@ -352,6 +377,14 @@ fn append_note(services: &AppServices, reference: &str, text: &str) -> String {
         }
         Err(error) => format!("Brain error: {error}"),
     }
+}
+
+/// The note a write call targets, as `(title, vault-relative path)`, for the
+/// approval preview. `None` when the reference does not resolve.
+pub fn target_note(services: &AppServices, call: &ToolCall) -> Option<(String, String)> {
+    let id = find_note(services, resolve_ref(call))?;
+    let note = services.load_note(id).ok()?.note;
+    Some((note.title, note.relative_path))
 }
 
 /// Resolves a note reference that may be a UUID, a `[[wikilink]]` target, or a
@@ -423,6 +456,30 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn move_note_relocates_without_copying() {
+        let (_guard, services) = TempVault::open();
+        run_tool(
+            &services,
+            &call("create_note", &[("title", "Call Acme"), ("body", "notes")]),
+        );
+        let moved = run_tool(
+            &services,
+            &call(
+                "move_note",
+                &[("title", "Call Acme"), ("folder", "driva/calls/clientes")],
+            ),
+        );
+        assert!(moved.contains("driva/calls/clientes/"), "{moved}");
+        let listed = run_tool(&services, &call("list_notes", &[]));
+        assert_eq!(listed.matches("Call Acme").count(), 1, "{listed}");
+        let back = run_tool(
+            &services,
+            &call("move_note", &[("title", "Call Acme"), ("folder", "root")]),
+        );
+        assert!(back.contains("to call-acme.md"), "{back}");
     }
 
     #[test]

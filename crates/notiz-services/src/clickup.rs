@@ -21,7 +21,7 @@ const API_BASE: &str = "https://api.clickup.com/api/v2";
 /// Validates an API key by fetching the authenticated user, returning a display
 /// label (the username or email) for the connected account.
 pub async fn validate_key(key: &str) -> AgentResult<String> {
-    let client = reqwest::Client::new();
+    let client = http_client();
     let user: UserResponse = get_json(&client, &format!("{API_BASE}/user"), key.trim()).await?;
     let label = user
         .user
@@ -37,10 +37,21 @@ pub async fn validate_key(key: &str) -> AgentResult<String> {
 pub async fn run_tool(account_id: Uuid, call: ToolCall) -> AgentResult<String> {
     let key = oauth::load_api_key(account_id)?
         .ok_or_else(|| AgentError::Config("ClickUp is not connected".to_owned()))?;
-    let client = reqwest::Client::new();
-    let max = call.arg("max").parse::<usize>().unwrap_or(10).clamp(1, 50);
+    let client = http_client();
+    // A board read needs enough rows to filter by assignee or tag.
+    let default_max = if matches!(call.tool.as_str(), "list_tasks" | "my_tasks") {
+        40
+    } else {
+        10
+    };
+    let max = call
+        .arg("max")
+        .parse::<usize>()
+        .unwrap_or(default_max)
+        .clamp(1, 100);
     match call.tool.as_str() {
         "list_tasks" => list_tasks(&client, &key, call.arg("list_id"), max).await,
+        "my_tasks" => my_tasks(&client, &key, call.arg("list_id"), max).await,
         "search_tasks" => search_tasks(&client, &key, call.arg("query"), max).await,
         "read_task" => read_task(&client, &key, call.arg("task_id")).await,
         "list_spaces" => list_spaces(&client, &key).await,
@@ -67,19 +78,122 @@ async fn list_tasks(
     list_id: &str,
     max: usize,
 ) -> AgentResult<String> {
-    let list_id = list_id.trim();
+    let list_id = list_id_from(list_id);
     if list_id.is_empty() {
         return Err(AgentError::Config(
             "list_tasks needs a list_id (use list_spaces to find one)".to_owned(),
         ));
     }
-    let tasks: TaskList = get_json(
-        client,
-        &format!("{API_BASE}/list/{}/task?subtasks=true", urlencode(list_id)),
-        key,
-    )
-    .await?;
-    Ok(render_tasks(&tasks.tasks, max))
+    // ClickUp pages 100 tasks at a time; read a few pages so a busy board is
+    // covered, then keep the most recently updated ones.
+    let mut all = Vec::new();
+    for page in 0..3 {
+        let tasks: TaskList = get_json(
+            client,
+            &format!(
+                "{API_BASE}/list/{}/task?subtasks=true&order_by=updated&page={page}",
+                urlencode(&list_id)
+            ),
+            key,
+        )
+        .await?;
+        let done = tasks.last_page.unwrap_or(tasks.tasks.len() < 100);
+        all.extend(tasks.tasks);
+        if done {
+            break;
+        }
+    }
+    Ok(format!(
+        "{} open task(s) in list {list_id}:\n{}",
+        all.len(),
+        render_tasks(&all, max)
+    ))
+}
+
+/// Accepts a bare list id or a ClickUp URL (`…/v/li/<id>`, `…/li/<id>`,
+/// `…/l/<id>`, `…/v/l/6-<id>-1`) and returns the list id.
+fn list_id_from(input: &str) -> String {
+    let input = input.trim();
+    let parts: Vec<&str> = input.split(['/', '?', '#']).collect();
+    for window in parts.windows(2) {
+        if matches!(window[0], "li" | "l") {
+            let id = window[1];
+            // Board/list view ids look like `6-<list_id>-1`.
+            let mut segments = id.split('-');
+            return match (segments.next(), segments.next()) {
+                (Some(_), Some(inner)) if id.matches('-').count() == 2 => inner.to_owned(),
+                _ => id.to_owned(),
+            };
+        }
+    }
+    input.to_owned()
+}
+
+/// Accepts a bare task id or a task URL (`…/t/<id>` or `…/t/<team>/<id>`).
+fn task_id_from(input: &str) -> String {
+    let input = input.trim();
+    let parts: Vec<&str> = input
+        .split(['/', '?', '#'])
+        .filter(|p| !p.is_empty())
+        .collect();
+    if let Some(at) = parts.iter().position(|p| *p == "t") {
+        let rest = &parts[at + 1..];
+        return match rest {
+            [team, id] if team.chars().all(|c| c.is_ascii_digit()) => (*id).to_owned(),
+            [id, ..] => (*id).to_owned(),
+            [] => String::new(),
+        };
+    }
+    input.to_owned()
+}
+
+/// Open tasks assigned to the connected user, optionally within one list
+/// (`list_id` may be an id or a list URL). ClickUp filters server-side by the
+/// user's id, so this is exact instead of guessing from assignee names.
+async fn my_tasks(
+    client: &reqwest::Client,
+    key: &str,
+    list_id: &str,
+    max: usize,
+) -> AgentResult<String> {
+    let me: UserResponse = get_json(client, &format!("{API_BASE}/user"), key).await?;
+    let Some(user_id) = me.user.id else {
+        return Err(AgentError::Config(
+            "ClickUp did not return your user id".to_owned(),
+        ));
+    };
+    let list_id = list_id_from(list_id);
+    let base = if list_id.is_empty() {
+        let teams: TeamList = get_json(client, &format!("{API_BASE}/team"), key).await?;
+        let Some(team) = teams.teams.first() else {
+            return Ok("No ClickUp workspace found.".to_owned());
+        };
+        format!("{API_BASE}/team/{}/task", urlencode(&team.id))
+    } else {
+        format!("{API_BASE}/list/{}/task", urlencode(&list_id))
+    };
+    let mut all = Vec::new();
+    for page in 0..3 {
+        let tasks: TaskList = get_json(
+            client,
+            &format!("{base}?assignees[]={user_id}&subtasks=true&order_by=updated&page={page}"),
+            key,
+        )
+        .await?;
+        let done = tasks.last_page.unwrap_or(tasks.tasks.len() < 100);
+        all.extend(tasks.tasks);
+        if done {
+            break;
+        }
+    }
+    if all.is_empty() {
+        return Ok("No open tasks are assigned to you there.".to_owned());
+    }
+    Ok(format!(
+        "{} open task(s) assigned to you:\n{}",
+        all.len(),
+        render_tasks(&all, max)
+    ))
 }
 
 async fn search_tasks(
@@ -112,9 +226,10 @@ async fn search_tasks(
         }
         for task in tasks.tasks {
             let haystack = format!(
-                "{} {}",
+                "{} {} {}",
                 task.name.to_lowercase(),
-                task.text_content.clone().unwrap_or_default().to_lowercase()
+                task.text_content.clone().unwrap_or_default().to_lowercase(),
+                task_details(&task).to_lowercase()
             );
             if needle.is_empty() || haystack.contains(&needle) {
                 matches.push(task);
@@ -134,19 +249,23 @@ async fn search_tasks(
 }
 
 async fn read_task(client: &reqwest::Client, key: &str, task_id: &str) -> AgentResult<String> {
-    let task_id = task_id.trim();
+    let task_id = task_id_from(task_id);
     if task_id.is_empty() {
         return Err(AgentError::Config("read_task needs a task_id".to_owned()));
     }
     let task: Task = get_json(
         client,
-        &format!("{API_BASE}/task/{}", urlencode(task_id)),
+        &format!("{API_BASE}/task/{}", urlencode(&task_id)),
         key,
     )
     .await?;
     let mut out = format!("Task {} — {}\n", task.id, task.name);
     if let Some(status) = task.status.as_ref().map(|s| s.status.as_str()) {
         out.push_str(&format!("Status: {status}\n"));
+    }
+    let details = task_details(&task);
+    if !details.is_empty() {
+        out.push_str(&format!("{details}\n"));
     }
     if let Some(url) = &task.url {
         out.push_str(&format!("URL: {url}\n"));
@@ -277,14 +396,63 @@ fn render_tasks(tasks: &[Task], max: usize) -> String {
             .map(|s| s.status.as_str())
             .unwrap_or("—");
         out.push_str(&format!(
-            "{}. id={} | {} [{}]\n",
+            "{}. id={} | {} [{}]",
             index + 1,
             task.id,
             task.name,
             status
         ));
+        let details = task_details(task);
+        if !details.is_empty() {
+            out.push_str(&format!(" | {details}"));
+        }
+        out.push('\n');
+    }
+    if tasks.len() > max {
+        out.push_str(&format!(
+            "(+{} more; raise max to see them)\n",
+            tasks.len() - max
+        ));
     }
     out
+}
+
+/// Assignees, tags, priority and dates — what the model needs to answer
+/// "which tasks are mine / for DataOps / due today".
+fn task_details(task: &Task) -> String {
+    let mut parts = Vec::new();
+    let people: Vec<String> = task
+        .assignees
+        .iter()
+        .filter_map(|a| a.username.clone().or_else(|| a.email.clone()))
+        .collect();
+    if !people.is_empty() {
+        parts.push(format!("assignees: {}", people.join(", ")));
+    }
+    let tags: Vec<&str> = task.tags.iter().map(|t| t.name.as_str()).collect();
+    if !tags.is_empty() {
+        parts.push(format!("tags: {}", tags.join(", ")));
+    }
+    if let Some(priority) = task.priority.as_ref().and_then(|p| p.priority.as_deref()) {
+        parts.push(format!("priority: {priority}"));
+    }
+    if let Some(due) = task.due_date.as_deref().and_then(format_ms) {
+        parts.push(format!("due: {due}"));
+    }
+    if let Some(created) = task.date_created.as_deref().and_then(format_ms) {
+        parts.push(format!("created: {created}"));
+    }
+    if let Some(list) = task.list.as_ref() {
+        parts.push(format!("list: {}", list.name));
+    }
+    parts.join(" | ")
+}
+
+/// ClickUp dates are millisecond epoch strings; show them as local dates.
+fn format_ms(ms: &str) -> Option<String> {
+    let ms = ms.parse::<i64>().ok()?;
+    let at = chrono::DateTime::from_timestamp_millis(ms)?.with_timezone(&chrono::Local);
+    Some(at.format("%Y-%m-%d %H:%M").to_string())
 }
 
 // --- wire types --------------------------------------------------------------
@@ -296,6 +464,8 @@ struct UserResponse {
 
 #[derive(Deserialize)]
 struct User {
+    #[serde(default)]
+    id: Option<i64>,
     #[serde(default)]
     username: Option<String>,
     #[serde(default)]
@@ -360,9 +530,11 @@ struct ListInfo {
 struct TaskList {
     #[serde(default)]
     tasks: Vec<Task>,
+    #[serde(default)]
+    last_page: Option<bool>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct Task {
     id: String,
     #[serde(default)]
@@ -375,6 +547,30 @@ struct Task {
     description: Option<String>,
     #[serde(default)]
     url: Option<String>,
+    #[serde(default)]
+    assignees: Vec<User>,
+    #[serde(default)]
+    tags: Vec<Tag>,
+    #[serde(default)]
+    priority: Option<Priority>,
+    #[serde(default)]
+    due_date: Option<String>,
+    #[serde(default)]
+    date_created: Option<String>,
+    #[serde(default)]
+    list: Option<ListInfo>,
+}
+
+#[derive(Deserialize)]
+struct Tag {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Priority {
+    #[serde(default)]
+    priority: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -384,6 +580,15 @@ struct Status {
 }
 
 // --- HTTP helpers ------------------------------------------------------------
+
+/// Bounded so a stalled ClickUp call never leaves the agent "thinking".
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(45))
+        .build()
+        .unwrap_or_default()
+}
 
 async fn get_json<T: for<'de> Deserialize<'de>>(
     client: &reqwest::Client,
@@ -457,25 +662,50 @@ mod tests {
                 status: Some(Status {
                     status: "in progress".into(),
                 }),
-                text_content: None,
-                description: None,
-                url: None,
+                assignees: vec![User {
+                    id: None,
+                    username: Some("Rafael".into()),
+                    email: None,
+                }],
+                tags: vec![Tag {
+                    name: "dataops".into(),
+                }],
+                ..Task::default()
             },
             Task {
                 id: "def".into(),
                 name: "Write docs".into(),
-                status: None,
-                text_content: None,
-                description: None,
-                url: None,
+                ..Task::default()
             },
         ];
         let out = render_tasks(&tasks, 1);
         assert!(out.contains("id=abc"));
         assert!(out.contains("[in progress]"));
-        // Bounded to `max`, so the second task is omitted.
+        assert!(out.contains("assignees: Rafael"));
+        assert!(out.contains("tags: dataops"));
+        // Bounded to `max`, so the second task is omitted but counted.
         assert!(!out.contains("def"));
+        assert!(out.contains("+1 more"));
         assert_eq!(render_tasks(&[], 5), "No tasks found.");
+    }
+
+    #[test]
+    fn ids_are_read_from_clickup_urls() {
+        assert_eq!(
+            list_id_from("https://app.clickup.com/90131820938/v/li/901317100213"),
+            "901317100213"
+        );
+        assert_eq!(
+            list_id_from("https://app.clickup.com/90131820938/v/l/6-901317100213-1"),
+            "901317100213"
+        );
+        assert_eq!(list_id_from(" 901317100213 "), "901317100213");
+        assert_eq!(task_id_from("https://app.clickup.com/t/86abc12"), "86abc12");
+        assert_eq!(
+            task_id_from("https://app.clickup.com/t/90131820938/DEV-42"),
+            "DEV-42"
+        );
+        assert_eq!(task_id_from("17tmpu8rb94"), "17tmpu8rb94");
     }
 
     #[test]

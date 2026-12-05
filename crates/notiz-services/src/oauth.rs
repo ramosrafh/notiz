@@ -138,7 +138,11 @@ pub async fn connect(config: OAuthConfig) -> AgentResult<Connection> {
 pub async fn access_token(config: &OAuthConfig, account_id: Uuid) -> AgentResult<String> {
     let refresh = load_refresh_token(account_id)?
         .ok_or_else(|| AgentError::Config("account is not connected".to_owned()))?;
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
     let body = form_body(&[
         ("refresh_token", refresh.as_str()),
         ("client_id", config.client_id.trim()),

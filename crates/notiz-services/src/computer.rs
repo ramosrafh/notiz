@@ -10,8 +10,13 @@
 //!   session; [`screencast`] streams live JPEG frames for the "watch / take
 //!   control" view and forwards the user's mouse and keys.
 
-use std::path::PathBuf;
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use base64::Engine as _;
 use futures::{SinkExt, StreamExt};
@@ -221,8 +226,98 @@ const DISGUISE_SCRIPT: &str = r#"(() => {
   def(window, 'outerHeight', window.innerHeight + 85);
 })();"#;
 
+const IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
+
+#[derive(Default)]
+struct BrowserLifetime {
+    last_used: Option<Instant>,
+    watchdog: bool,
+}
+
+#[derive(Default)]
+struct BrowserProfile {
+    lifetime: Arc<AsyncMutex<BrowserLifetime>>,
+    port: tokio::sync::watch::Sender<Option<u16>>,
+}
+
+fn browser_profile(profile: &str) -> Arc<BrowserProfile> {
+    static PROFILES: OnceLock<Mutex<HashMap<String, Arc<BrowserProfile>>>> = OnceLock::new();
+    PROFILES
+        .get_or_init(Mutex::default)
+        .lock()
+        .expect("browser profiles lock")
+        .entry(profile.to_owned())
+        .or_default()
+        .clone()
+}
+
+fn idle_time_left(last_used: Instant) -> Duration {
+    IDLE_TIMEOUT.saturating_sub(last_used.elapsed())
+}
+
+/// A tool holds this lock while it works, so the idle timer cannot stop a
+/// browser between connecting and finishing the operation.
+struct BrowserUse(OwnedMutexGuard<BrowserLifetime>);
+
+impl Drop for BrowserUse {
+    fn drop(&mut self) {
+        self.0.last_used = Some(Instant::now());
+    }
+}
+
+async fn use_browser(profile: &str) -> AgentResult<(u16, BrowserUse)> {
+    let state = browser_profile(profile);
+    let mut lifetime = state.lifetime.clone().lock_owned().await;
+    let port = start_browser(profile).await?;
+    state
+        .port
+        .send_if_modified(|current| current.replace(port) != Some(port));
+    if !lifetime.watchdog {
+        lifetime.watchdog = true;
+        tokio::spawn(stop_when_idle(profile.to_owned(), state));
+    }
+    Ok((port, BrowserUse(lifetime)))
+}
+
+async fn stop_when_idle(profile: String, state: Arc<BrowserProfile>) {
+    loop {
+        let delay = {
+            let mut lifetime = state.lifetime.lock().await;
+            let Some(last_used) = lifetime.last_used else {
+                lifetime.watchdog = false;
+                return;
+            };
+            let remaining = idle_time_left(last_used);
+            if remaining.is_zero() {
+                if stop_browser(&profile).await.is_ok() {
+                    state.port.send_replace(None);
+                    *lifetime = BrowserLifetime::default();
+                    return;
+                }
+                Duration::from_secs(30)
+            } else {
+                remaining
+            }
+        };
+        tokio::time::sleep(delay).await;
+    }
+}
+
 /// Starts (or reuses) the computer for `profile` and returns its CDP port.
 pub async fn ensure_running(profile: &str) -> AgentResult<u16> {
+    let (port, _activity) = use_browser(profile).await?;
+    let mut session = Session::connect(port).await?;
+    if let Ok(href) = session.eval("location.href").await
+        && is_blank(href.as_str().unwrap_or_default())
+    {
+        session
+            .call("Page.navigate", json!({ "url": START_PAGE_URL }))
+            .await?;
+    }
+    Ok(port)
+}
+
+async fn start_browser(profile: &str) -> AgentResult<u16> {
     let (name, port) = container_for(profile);
     if !is_running(profile).await {
         let _ = docker(&["rm", "-f", &name]).await;
@@ -280,6 +375,18 @@ pub async fn ensure_running(profile: &str) -> AgentResult<u16> {
 
 /// Stops the computer for `profile` (the profile, and its logins, stay).
 pub async fn stop(profile: &str) -> AgentResult<()> {
+    let state = browser_profile(profile);
+    let mut lifetime = state.lifetime.lock().await;
+    stop_browser(profile).await?;
+    lifetime.last_used = None;
+    state.port.send_replace(None);
+    Ok(())
+}
+
+async fn stop_browser(profile: &str) -> AgentResult<()> {
+    if !is_running(profile).await {
+        return Ok(());
+    }
     let (name, _) = container_for(profile);
     docker(&["stop", "-t", "3", &name]).await.map(|_| ())
 }
@@ -336,16 +443,27 @@ async fn page_ws_url(port: u16) -> AgentResult<String> {
 struct Session {
     ws: Ws,
     next: u64,
+    _activity: Option<BrowserUse>,
 }
 
 impl Session {
     async fn open(profile: &str) -> AgentResult<Self> {
-        let port = ensure_running(profile).await?;
+        let (port, activity) = use_browser(profile).await?;
+        let mut session = Self::connect(port).await?;
+        session._activity = Some(activity);
+        Ok(session)
+    }
+
+    async fn connect(port: u16) -> AgentResult<Self> {
         let url = page_ws_url(port).await?;
         let (ws, _) = tokio_tungstenite::connect_async(url)
             .await
             .map_err(|e| AgentError::Http(e.to_string()))?;
-        let mut session = Self { ws, next: 1 };
+        let mut session = Self {
+            ws,
+            next: 1,
+            _activity: None,
+        };
         session.disguise().await;
         Ok(session)
     }
@@ -656,95 +774,129 @@ pub enum ViewEvent {
     Frame(Vec<u8>),
     /// URL changed (after a navigation).
     Url(String),
+    Standby,
     Error(String),
 }
 
-/// Streams the page live (CDP screencast) and applies the user's input.
-/// Ends when the receiver is dropped or the browser goes away.
+/// Observe browser activity without starting Chromium or resetting its idle timer.
 pub fn screencast(profile: String) -> impl futures::Stream<Item = ViewEvent> {
     iced_stream(move |mut out| async move {
-        let mut session = match Session::open(&profile).await {
-            Ok(session) => session,
-            Err(error) => {
-                let _ = out.send(ViewEvent::Error(error.to_string())).await;
+        let state = browser_profile(&profile);
+        let mut ports = state.port.subscribe();
+        loop {
+            let port = *ports.borrow_and_update();
+            if let Some(port) = port {
+                tokio::select! {
+                    _ = stream_page(port, &state, &mut out) => {},
+                    change = ports.changed() => {
+                        if change.is_err() { return; }
+                        continue;
+                    }
+                }
+            } else if out.send(ViewEvent::Standby).await.is_err() {
                 return;
             }
-        };
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Input>();
-        if out.send(ViewEvent::Ready(tx)).await.is_err() {
-            return;
-        }
-        let start = json!({
-            "format": "jpeg", "quality": 72,
-            "maxWidth": VIEWPORT.0, "maxHeight": VIEWPORT.1, "everyNthFrame": 1,
-        });
-        let _ = session.call("Page.enable", json!({})).await;
-        // A fresh browser sits on about:blank (a white void): show the Notiz
-        // start page instead. Real pages (restored sessions) are left alone.
-        if let Ok(href) = session.eval("location.href").await
-            && is_blank(href.as_str().unwrap_or_default())
-        {
-            let _ = session
-                .call("Page.navigate", json!({ "url": START_PAGE_URL }))
-                .await;
-        }
-        let _ = out
-            .send(ViewEvent::Url(
-                session
-                    .eval("location.href")
-                    .await
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .unwrap_or_default(),
-            ))
-            .await;
-        if let Err(error) = session.call("Page.startScreencast", start).await {
-            let _ = out.send(ViewEvent::Error(error.to_string())).await;
-            return;
-        }
-        let mut next = 10_000u64;
-        loop {
-            tokio::select! {
-                frame = session.ws.next() => {
-                    let Some(Ok(WsMessage::Text(raw))) = frame else { break };
-                    let Ok(value) = serde_json::from_str::<Value>(&raw) else { continue };
-                    match value["method"].as_str() {
-                        Some("Page.screencastFrame") => {
-                            let params = &value["params"];
-                            next += 1;
-                            let ack = json!({ "id": next, "method": "Page.screencastFrameAck",
-                                "params": { "sessionId": params["sessionId"] } });
-                            let _ = session.ws.send(WsMessage::text(ack.to_string())).await;
-                            if let Ok(bytes) = decode(params["data"].as_str().unwrap_or_default())
-                                && out.send(ViewEvent::Frame(bytes)).await.is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Some("Page.frameNavigated") => {
-                            let frame = &value["params"]["frame"];
-                            if frame.get("parentId").is_none()
-                                && let Some(url) = frame["url"].as_str()
-                            {
-                                let _ = out.send(ViewEvent::Url(url.to_owned())).await;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                input = rx.recv() => {
-                    let Some(input) = input else { break };
-                    for (method, params) in input_commands(input) {
-                        next += 1;
-                        let request = json!({ "id": next, "method": method, "params": params });
-                        if session.ws.send(WsMessage::text(request.to_string())).await.is_err() {
-                            return;
-                        }
-                    }
-                }
+            if ports.changed().await.is_err() {
+                return;
             }
         }
     })
+}
+
+async fn stream_page(
+    port: u16,
+    state: &BrowserProfile,
+    out: &mut futures::channel::mpsc::Sender<ViewEvent>,
+) {
+    let mut session = match Session::connect(port).await {
+        Ok(session) => session,
+        Err(error) => {
+            let _ = out.send(ViewEvent::Error(error.to_string())).await;
+            return;
+        }
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Input>();
+    if out.send(ViewEvent::Ready(tx)).await.is_err() {
+        return;
+    }
+    let start = json!({
+        "format": "jpeg", "quality": 72,
+        "maxWidth": VIEWPORT.0, "maxHeight": VIEWPORT.1, "everyNthFrame": 1,
+    });
+    let _ = session.call("Page.enable", json!({})).await;
+    // A fresh browser sits on about:blank (a white void): show the Notiz
+    // start page instead. Real pages (restored sessions) are left alone.
+    if let Ok(href) = session.eval("location.href").await
+        && is_blank(href.as_str().unwrap_or_default())
+    {
+        let _ = session
+            .call("Page.navigate", json!({ "url": START_PAGE_URL }))
+            .await;
+    }
+    let _ = out
+        .send(ViewEvent::Url(
+            session
+                .eval("location.href")
+                .await
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default(),
+        ))
+        .await;
+    if let Err(error) = session.call("Page.startScreencast", start).await {
+        let _ = out.send(ViewEvent::Error(error.to_string())).await;
+        return;
+    }
+    let mut next = 10_000u64;
+    loop {
+        tokio::select! {
+            frame = session.ws.next() => {
+                let Some(Ok(WsMessage::Text(raw))) = frame else { break };
+                let Ok(value) = serde_json::from_str::<Value>(&raw) else { continue };
+                match value["method"].as_str() {
+                    Some("Page.screencastFrame") => {
+                        let params = &value["params"];
+                        next += 1;
+                        let ack = json!({ "id": next, "method": "Page.screencastFrameAck",
+                            "params": { "sessionId": params["sessionId"] } });
+                        let _ = session.ws.send(WsMessage::text(ack.to_string())).await;
+                        if let Ok(bytes) = decode(params["data"].as_str().unwrap_or_default())
+                            && out.send(ViewEvent::Frame(bytes)).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Some("Page.frameNavigated") => {
+                        let frame = &value["params"]["frame"];
+                        if frame.get("parentId").is_none()
+                            && let Some(url) = frame["url"].as_str()
+                        {
+                            let _ = out.send(ViewEvent::Url(url.to_owned())).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            input = rx.recv() => {
+                let Some(input) = input else { break };
+                let mut lifetime = state.lifetime.lock().await;
+                if state.port.borrow().is_none() {
+                    return;
+                }
+                lifetime.last_used = Some(Instant::now());
+                for (method, params) in input_commands(input) {
+                    next += 1;
+                    let request = json!({ "id": next, "method": method, "params": params });
+                    if session.ws.send(WsMessage::text(request.to_string())).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    let _ = out
+        .send(ViewEvent::Error("Browser connection closed.".into()))
+        .await;
 }
 
 /// CDP commands for one viewer input (fire-and-forget).
@@ -923,21 +1075,13 @@ mod tests {
             "{tells}"
         );
         if let Ok(path) = std::env::var("NOTIZ_START_SHOT") {
-            std::fs::write(path, screenshot(profile).await.unwrap()).unwrap();
-        }
-        // Manual check against a public bot detector:
-        // NOTIZ_BOT_SHOT=/tmp/bot.png … -- --include-ignored
-        if let Ok(path) = std::env::var("NOTIZ_BOT_SHOT") {
-            session
-                .call(
-                    "Page.navigate",
-                    json!({ "url": "https://bot.sannysoft.com" }),
-                )
+            let shot = session
+                .call("Page.captureScreenshot", json!({"format":"jpeg"}))
                 .await
                 .unwrap();
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            std::fs::write(path, screenshot(profile).await.unwrap()).unwrap();
+            std::fs::write(path, decode(shot["data"].as_str().unwrap()).unwrap()).unwrap();
         }
+        drop(session);
         let page = run_tool(
             profile,
             ToolCall {

@@ -343,6 +343,12 @@ enum Message {
     TitleChanged(String),
     TagsChanged(String),
     EditorAction(text_editor::Action),
+    /// Enter in the note editor (list continuation aware).
+    EditorListEnter,
+    /// Backspace that removes a whole indent level (soft tab) when possible.
+    EditorBackspace,
+    /// Tab (true) / Shift+Tab (false) in the note editor.
+    EditorIndent(bool),
     MoveLinkSuggestion(i32),
     AcceptLinkSuggestion(usize),
     DismissLinkSuggestions,
@@ -371,6 +377,10 @@ enum Message {
     EndTreeInteraction,
     TreeNoteMoved(Uuid, Result<MutationResult, String>),
     TreeFolderMoved(String, Result<FolderMutationResult, String>),
+    StartRename(TreeItem),
+    RenameDraftChanged(String),
+    ConfirmRename,
+    TreeNoteRenamed(Result<MutationResult, String>),
     TreeOrderSaved(Result<AppSnapshot, String>),
     RefreshRequested,
     Refreshed(Result<AppSnapshot, String>),
@@ -379,6 +389,9 @@ enum Message {
     Graph(graph::Message),
     GraphPositionSaved(Result<(), String>),
     ResetGraphView,
+    GraphQueryChanged(String),
+    GraphZoom(i32),
+    ToggleGraphOrphans,
     ToggleSidebar,
     ToggleInspector,
     SidebarResizeStart,
@@ -396,11 +409,8 @@ enum Message {
     PaletteSubmit,
     PaletteExecute(PaletteAction),
     PreviewScrolled(f32),
-    /// The chat log was scrolled; carries the relative vertical offset (0=top,
-    /// 1=bottom) so streaming only auto-follows when the user is at the bottom.
+    /// Distance from the bottom in pixels, so streaming follows only when pinned.
     ChatScrolled(f32),
-    /// A frame was drawn while the chat still has to land on its latest message.
-    ChatSnapFrame,
     /// Reveal an older page of messages in the chat log (WhatsApp-style).
     ChatRevealOlder,
     ToggleNoteSearch,
@@ -431,10 +441,11 @@ enum Message {
     /// Load a routine's prompt into the chat composer so the user can refine it
     /// and ask the agent to update it.
     EditRoutine(Uuid),
-    /// A routine's timer elapsed: run its saved prompt against its agent.
-    RunRoutine(Uuid),
     ChatInputChanged(String),
+    ChatEditorAction(text_editor::Action),
     SendChat,
+    RetryChat(Uuid),
+    GmailMessageLoaded(Uuid, String, Result<Option<(String, String)>, String>),
     /// A suggested follow-up chip was tapped: put it in the composer and focus
     /// it so the user can edit or send.
     UseSuggestion(String),
@@ -457,6 +468,8 @@ enum Message {
     TeammateToolFinished(Result<String, String>),
     /// Expand/collapse a handoff chip in the chat at the given log index.
     ToggleHandoff(usize),
+    /// A desktop notification was shown; persist the same event as a chat card.
+    NotificationShown(Uuid, String, String),
     /// A tool's result came back; feed it to the model for a follow-up reply.
     ToolFinished(Uuid, Result<String, String>),
     /// Approve the pending write tool and execute it.
@@ -495,14 +508,13 @@ enum Message {
         Option<(u16, u16)>,
         Option<iced::widget::image::Allocation>,
     ),
-    /// Show the agent computer for the open agent (starts it if needed).
+    /// Explicitly start the browser, then show it.
     ComputerOpen,
-    /// Hide the viewer (the browser keeps running).
-    ComputerHide,
+    ComputerStarted(Uuid, Result<(), String>),
     ComputerStop,
-    ComputerStopped(Result<(), String>),
+    ComputerStopped(Uuid, Result<(), String>),
     ComputerRetry,
-    ComputerEvent(notiz_services::computer::ViewEvent),
+    ComputerEvent(Uuid, notiz_services::computer::ViewEvent),
     ComputerToggleControl,
     ComputerUrlInput(String),
     ComputerUrlSubmit,
@@ -625,6 +637,9 @@ struct Notiz {
     tree_sort: TreeSort,
     selected_folder: String,
     folder_creator_open: bool,
+    /// Inline rename in the file tree: the item and its draft name.
+    renaming: Option<TreeItem>,
+    rename_draft: String,
     folder_name: String,
     note_creator_open: bool,
     note_creator_title: String,
@@ -662,6 +677,7 @@ struct Notiz {
     graph: KnowledgeGraph,
     graph_selected: Option<Uuid>,
     graph_view_revision: u64,
+    graph_options: graph::Options,
     mode: WorkspaceMode,
     open_tabs: Vec<WorkspaceTab>,
     active_tab: Option<WorkspaceTab>,
@@ -725,14 +741,28 @@ struct Notiz {
     chat_agent: Option<Uuid>,
     chat_messages: Vec<ChatMessage>,
     chat_input: String,
+    /// Multiline composer mirroring `chat_input` (wraps and grows as you type).
+    chat_editor: text_editor::Content,
     chat_sending: bool,
+    /// Agent whose model/tool task is actually in flight. This is separate from
+    /// `chat_agent`, because the user may switch chats while a routine runs.
+    working_agent: Option<Uuid>,
+    /// Due routines waiting for the agent loop to be free, with the slot each
+    /// one missed (set when it was due while the app was closed). Several
+    /// missed slots of one routine collapse into a single catch-up run.
+    routine_queue: std::collections::VecDeque<(Uuid, Option<i64>)>,
+    /// Transcript of the working agent (or of an agent with a pending approval)
+    /// while another chat is visible. Background events run against it.
+    working_messages: Option<(Uuid, Vec<ChatMessage>)>,
+    /// A prompt sent while another agent was working; it starts when that
+    /// agent finishes, so only one model run is in flight at a time.
+    queued_send: Option<Uuid>,
+    /// The chat whose latest response needs an execution notice.
+    chat_response_issue: Option<(Uuid, ChatResponseIssue)>,
     /// Whether the chat log is pinned to the bottom. Starts true; set false when
     /// the user scrolls up, so streaming deltas stop yanking the view down, and
     /// back to true once they scroll near the bottom again.
     chat_at_bottom: bool,
-    /// Frames left to re-snap the chat to its newest message after it was
-    /// rebuilt (switching to Agents or to another agent).
-    chat_snap_frames: u8,
     /// Whether the app window has keyboard focus. A reply arriving while the
     /// window is unfocused stays unread even if its chat is open.
     window_focused: bool,
@@ -755,8 +785,9 @@ struct Notiz {
     /// Short label shown in the thinking bubble while a tool runs (e.g.
     /// "Consulting Gmail…"); `None` means an ordinary completion is in flight.
     chat_activity: Option<String>,
-    /// A write tool the model wants to run, waiting for the user's approval.
-    pending_tool: Option<PendingTool>,
+    /// Write tools awaiting the user's approval, one per agent: each card lives
+    /// only in its own agent's chat and never leaks into another one.
+    pending_tools: std::collections::HashMap<Uuid, PendingTool>,
     /// An approved email waiting for Gmail to confirm delivery. It becomes a
     /// collapsible "Sent email" card only after the send succeeds.
     sending_email: Option<PendingTool>,
@@ -804,6 +835,9 @@ struct Notiz {
     agent_role: text_editor::Content,
     /// Editable body of the pending email draft (mirrored into its `body` arg).
     draft_body: text_editor::Content,
+    /// Whose pending draft `draft_body` holds; it is reloaded from that agent's
+    /// draft args whenever a different chat is shown.
+    draft_owner: Option<Uuid>,
     /// Searchable model list for the agent editor's model picker.
     model_options: combo_box::State<String>,
     /// Searchable model list for the Voice (dictation) model picker.
@@ -834,10 +868,12 @@ const DRAFT_EDITED: &str = "[draft edited by user]";
 /// latest frame and URL, and whether the user has taken control.
 #[derive(Default)]
 struct ComputerView {
-    /// Profile being streamed; `Some` while the viewer is open.
+    /// Profile observed by the drawer or popup, even in standby.
     profile: Option<String>,
-    /// Bumped to restart the screencast subscription (retry/reconnect).
-    session: u32,
+    /// Distinguishes queued events after switching profiles or reconnecting.
+    session: Uuid,
+    starting: bool,
+    stopping: bool,
     /// The frame on screen. Only swapped once the next one is decoded and
     /// uploaded (see `ComputerFrameReady`), so the view never blanks.
     frame: Option<iced::widget::image::Handle>,
@@ -877,10 +913,11 @@ fn computer_profile(agent: &Agent) -> String {
     }
 }
 
-fn computer_stream(
-    key: &(String, u32),
-) -> impl futures::Stream<Item = notiz_services::computer::ViewEvent> + use<> {
+fn computer_stream(key: &(String, Uuid)) -> impl futures::Stream<Item = Message> + use<> {
+    use futures::StreamExt;
+    let session = key.1;
     notiz_services::computer::screencast(key.0.clone())
+        .map(move |event| Message::ComputerEvent(session, event))
 }
 
 fn draft_edit_note(call: &notiz_services::agents::ToolCall) -> String {
@@ -976,6 +1013,12 @@ fn note_preview(title: &str, excerpt: &str) -> String {
         .to_owned()
 }
 
+/// Drops inline emphasis markers (`**`, `__`, backticks) but keeps line breaks,
+/// for compact plain-text views of a reply.
+fn strip_emphasis(content: &str) -> String {
+    content.replace("**", "").replace("__", "").replace('`', "")
+}
+
 fn plain_preview(content: &str) -> String {
     let mut out = String::with_capacity(content.len());
     for raw in content.lines() {
@@ -1000,10 +1043,10 @@ fn plain_preview(content: &str) -> String {
 /// Empty legacy replies are hidden too (the Markdown viewer calls them "Empty note").
 fn is_silent_reply(content: &str) -> bool {
     let content = content.trim();
-    // The model is told to reply "[NO_UPDATE]" when a routine found nothing, but
-    // it often appends a sentence ("[NO_UPDATE] Nothing new…"). Treat any reply
-    // that leads with the marker as silent so it never surfaces as a bubble.
-    content.is_empty() || content.starts_with("[NO_UPDATE]")
+    // Routine no-op markers are bookkeeping, even when the model puts a short
+    // lead-in before them. Keep real text only when it does not contain the
+    // marker at all.
+    content.is_empty() || content.contains("[NO_UPDATE]")
 }
 
 /// Splits a trailing `Follow-ups: a | b | c` line off an assistant reply.
@@ -1034,12 +1077,38 @@ fn split_followups(content: &str) -> (&str, Vec<String>) {
     (content[..line_start].trim_end(), suggestions)
 }
 
+const OPENED_EMAIL_CARD: &str = "[opened email]";
+
+fn is_opened_email(message: &ChatMessage) -> bool {
+    message.role == ChatRole::System && message.content == OPENED_EMAIL_CARD
+}
+
+fn opened_email_fields(message: &ChatMessage) -> Option<(&str, &str, &str, &str)> {
+    let result = message.content.strip_prefix("[tool result]\nId: ")?;
+    let (headers, body) = result.split_once("\n\n")?;
+    let field = |name| headers.lines().find_map(|line| line.strip_prefix(name));
+    Some((field("From: ")?, field("To: ")?, field("Subject: ")?, body))
+}
+
+fn greeting_reply(prompt: &str) -> Option<&'static str> {
+    let prompt = prompt.trim().trim_end_matches(['!', '.', '?']).trim();
+    match prompt.to_lowercase().as_str() {
+        "oi" | "olá" | "ola" | "oi, tudo bem" | "oi tudo bem" => Some("Olá! Como posso ajudar?"),
+        "bom dia" => Some("Bom dia! Como posso ajudar?"),
+        "boa tarde" => Some("Boa tarde! Como posso ajudar?"),
+        "boa noite" => Some("Boa noite! Como posso ajudar?"),
+        "hi" | "hello" | "hey" => Some("Hello! How can I help?"),
+        _ => None,
+    }
+}
+
 fn is_internal_message(message: &ChatMessage) -> bool {
     match message.role {
         ChatRole::User => {
             let trimmed = message.content.trim_start();
             trimmed.starts_with("[tool result]")
                 || trimmed.starts_with("[tool error]")
+                || trimmed.starts_with("[tool note]")
                 || trimmed.starts_with("[tool declined")
                 || trimmed.starts_with(DRAFT_EDITED)
                 || trimmed.starts_with("[teammate reply]")
@@ -1062,6 +1131,8 @@ fn is_internal_message(message: &ChatMessage) -> bool {
 fn is_chat_item(message: &ChatMessage) -> bool {
     is_summary(message)
         || is_sent_email(message)
+        || is_opened_email(message)
+        || notification_fields(message).is_some()
         || handoff_instruction(message).is_some()
         || called_by(message).is_some()
         || !is_internal_message(message)
@@ -1098,7 +1169,9 @@ fn latest_reply_at(messages: &[ChatMessage]) -> Option<i64> {
     messages
         .iter()
         .rev()
-        .filter(|m| m.role == ChatRole::Assistant && !is_internal_message(m))
+        .filter(|m| {
+            (m.role == ChatRole::Assistant && !is_internal_message(m)) || is_opened_email(m)
+        })
         .find_map(|m| m.at)
 }
 
@@ -1149,6 +1222,42 @@ fn alert_content(message: &ChatMessage) -> Option<(AlertKind, String, String)> {
     Some((kind, title.to_owned(), body.to_owned()))
 }
 
+/// Turns a one-paragraph enumeration ("1) A. 2) B.") into a Markdown list so
+/// notification bodies show one item per line. Text that already has line
+/// breaks, or no `1)`/`2)` sequence, is returned unchanged.
+fn split_inline_enumeration(body: &str) -> String {
+    let body = body.trim();
+    if body.contains('\n') || !body.starts_with("1)") {
+        return body.to_owned();
+    }
+    let mut items = Vec::new();
+    let mut rest = &body[2..];
+    let mut next = 2;
+    loop {
+        let marker = format!(" {next}) ");
+        match rest.find(&marker) {
+            Some(at) => {
+                items.push(rest[..at].trim());
+                rest = &rest[at + marker.len()..];
+                next += 1;
+            }
+            None => {
+                items.push(rest.trim());
+                break;
+            }
+        }
+    }
+    if items.len() < 2 {
+        return body.to_owned();
+    }
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| format!("{}. {item}", i + 1))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// If a message is an inbound delegation in the teammate's own chat
 /// (`(from Name) instruction`), returns `(name, instruction)`. Rendered as a
 /// small "called by" chip so the teammate's chat shows who called it.
@@ -1159,6 +1268,38 @@ fn called_by(message: &ChatMessage) -> Option<(String, String)> {
     let rest = message.content.trim_start().strip_prefix("(from ")?;
     let (name, instruction) = rest.split_once(')')?;
     Some((name.trim().to_owned(), instruction.trim().to_owned()))
+}
+
+fn handoff_is_automatic(history: &[ChatMessage], index: usize) -> bool {
+    history[..index]
+        .iter()
+        .rev()
+        .find(|message| message.role == ChatRole::User)
+        .is_some_and(|message| message.content.trim_start().starts_with("[routine:"))
+}
+
+/// The span of an inbound call starting at `start` in a teammate's chat: the
+/// index just past it (the next message the user typed, or the next call) and
+/// the teammate's final prose reply, if it has answered yet.
+fn call_extent(messages: &[ChatMessage], start: usize) -> (usize, Option<String>) {
+    let mut reply = None;
+    for (index, message) in messages.iter().enumerate().skip(start + 1) {
+        match message.role {
+            ChatRole::User => {
+                if called_by(message).is_some() || !is_internal_message(message) {
+                    return (index, reply);
+                }
+            }
+            ChatRole::Assistant
+                if notiz_services::agents::parse_tool_call(&message.content).is_none()
+                    && !message.content.trim().is_empty() =>
+            {
+                reply = Some(message.content.trim().to_owned());
+            }
+            _ => {}
+        }
+    }
+    (messages.len(), reply)
 }
 
 /// The two top-level areas Notiz switches between.
@@ -1246,6 +1387,18 @@ struct Typing {
     total: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectEmailMode {
+    Search,
+    LatestReply,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChatResponseIssue {
+    Interrupted { detail: String, retryable: bool },
+    ActionNotRun,
+}
+
 /// Tracks a streaming reply as tokens arrive. Once the stream finishes, the
 /// accumulated `text` is handed to the same handler non-streaming replies use,
 /// so tool calls and `@teammate` handoffs are detected on the whole reply.
@@ -1305,8 +1458,14 @@ impl Notiz {
             |services| services.initialize(),
             Message::Initialized,
         );
-        let agent_store =
-            AgentStore::open_default().unwrap_or_else(|_| AgentStore::at("agents.json"));
+        // Unit tests must never read or write the user's real agent config.
+        let agent_store = if cfg!(test) {
+            AgentStore::at(
+                std::env::temp_dir().join(format!("notiz-test-agents-{}.json", Uuid::new_v4())),
+            )
+        } else {
+            AgentStore::open_default().unwrap_or_else(|_| AgentStore::at("agents.json"))
+        };
         let mut agent_config = agent_store.load().unwrap_or_default();
         let agent_memory = AgentMemoryStore::for_vault(services.vault_path());
         // Agents without a "read until" marker (first run after the unread
@@ -1342,6 +1501,8 @@ impl Notiz {
                 tree_sort: TreeSort::Alphabetical,
                 selected_folder: String::new(),
                 folder_creator_open: false,
+                renaming: None,
+                rename_draft: String::new(),
                 folder_name: String::new(),
                 note_creator_open: false,
                 note_creator_title: String::new(),
@@ -1374,6 +1535,7 @@ impl Notiz {
                 graph: KnowledgeGraph::default(),
                 graph_selected: None,
                 graph_view_revision: 0,
+                graph_options: graph::Options::default(),
                 mode: WorkspaceMode::Editor,
                 open_tabs: Vec::new(),
                 active_tab: None,
@@ -1432,9 +1594,14 @@ impl Notiz {
                 chat_start: chat_page_start(&chat_messages, chat_messages.len()),
                 chat_messages,
                 chat_input: String::new(),
+                chat_editor: text_editor::Content::new(),
                 chat_sending: false,
+                working_agent: None,
+                routine_queue: std::collections::VecDeque::new(),
+                working_messages: None,
+                queued_send: None,
+                chat_response_issue: None,
                 chat_at_bottom: true,
-                chat_snap_frames: 0,
                 window_focused: true,
                 computer: ComputerView::default(),
                 agent_tab: AgentPanelTab::Details,
@@ -1443,7 +1610,7 @@ impl Notiz {
                 transcribing: false,
                 compacting: false,
                 chat_activity: None,
-                pending_tool: None,
+                pending_tools: std::collections::HashMap::new(),
                 tool_depth: 0,
                 delegation: None,
                 expanded_handoffs: HashSet::new(),
@@ -1465,21 +1632,165 @@ impl Notiz {
                 team_name_input: String::new(),
                 agent_role: text_editor::Content::new(),
                 draft_body: text_editor::Content::new(),
+                draft_owner: None,
                 model_options: combo_box::State::new(Vec::new()),
                 voice_models: combo_box::State::new(Vec::new()),
                 voice_loading_models: false,
             },
-            // Open the restored conversation at the newest message, not the top.
-            Task::batch([initialize, scroll_chat_to_bottom()]),
+            initialize,
         )
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
-        let task = self.update_inner(message);
+        // Events of an agent working behind another open chat run against that
+        // agent's own transcript, never the visible one.
+        let mut task = match self.background_owner(&message) {
+            Some(agent) => self.in_transcript(agent, |app| app.update_inner(message)),
+            None => self.update_inner(message),
+        };
+        if self.working_agent.is_none()
+            && let Some(agent) = self.queued_send.take()
+        {
+            task = Task::batch([task, self.start_turn(agent)]);
+        }
+        self.settle_run_state();
+        // The draft editor always shows the visible agent's own pending draft.
+        if self.draft_owner != self.chat_agent {
+            self.draft_owner = self.chat_agent;
+            let body = self
+                .visible_pending()
+                .map(|pending| pending.call.arg("body").to_owned())
+                .unwrap_or_default();
+            self.draft_body = text_editor::Content::with_text(&body);
+        }
         // Whatever just happened (a reply landed, the user switched agents or
         // scrolled), the conversation on screen counts as read.
         self.mark_open_chat_read();
+        // Text written into `chat_input` from code (suggestions, routine edits,
+        // dictation, clearing after send) is mirrored into the composer.
+        if self.chat_editor.text() != self.chat_input {
+            self.chat_editor = text_editor::Content::with_text(&self.chat_input);
+            self.chat_editor
+                .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        }
         task
+    }
+
+    /// The approval waiting in the visible chat, if that agent asked for one.
+    fn visible_pending(&self) -> Option<&PendingTool> {
+        self.pending_tools.get(&self.chat_agent?)
+    }
+
+    fn visible_pending_mut(&mut self) -> Option<&mut PendingTool> {
+        self.pending_tools.get_mut(&self.chat_agent?)
+    }
+
+    /// Removes the visible agent's approval. Another agent's card is untouched.
+    fn take_visible_pending(&mut self) -> Option<PendingTool> {
+        self.pending_tools.remove(&self.chat_agent?)
+    }
+
+    /// The agent a run-related event belongs to when that agent is not the
+    /// visible chat. Such events are applied to the agent's own transcript.
+    fn background_owner(&self, message: &Message) -> Option<Uuid> {
+        let owner = match message {
+            Message::ChatStream(agent, _)
+            | Message::GmailMessageLoaded(agent, _, _)
+            | Message::ToolFinished(agent, _)
+            | Message::NotificationShown(agent, _, _)
+            | Message::Compacted(agent, _) => Some(*agent),
+            Message::TeammateReplied(_) | Message::TeammateToolFinished(_) => {
+                self.delegation.as_ref().map(|delegation| delegation.lead)
+            }
+            _ => None,
+        }?;
+        (self.chat_agent != Some(owner)).then_some(owner)
+    }
+
+    /// Runs `f` with `agent`'s transcript swapped into `chat_messages`, so all
+    /// existing run logic works unchanged while another chat stays on screen.
+    fn in_transcript(
+        &mut self,
+        agent: Uuid,
+        f: impl FnOnce(&mut Self) -> Task<Message>,
+    ) -> Task<Message> {
+        let transcript = match self.working_messages.take() {
+            Some((owner, messages)) if owner == agent => messages,
+            other => {
+                self.working_messages = other;
+                self.agent_memory.load_history(agent)
+            }
+        };
+        let visible_agent = self.chat_agent.replace(agent);
+        let visible = std::mem::replace(&mut self.chat_messages, transcript);
+        let visible_start = self.chat_start;
+        let visible_bottom = self.chat_at_bottom;
+        let visible_typing = self.typing.take();
+        // Never auto-scroll the visible chat for background work.
+        self.chat_at_bottom = false;
+
+        let task = f(self);
+
+        let transcript = std::mem::replace(&mut self.chat_messages, visible);
+        self.chat_agent = visible_agent;
+        self.chat_start = visible_start;
+        self.chat_at_bottom = visible_bottom;
+        // A typewriter started in the background belongs to a hidden chat.
+        self.typing = visible_typing;
+        let still_running = self.working_agent == Some(agent);
+        if still_running {
+            self.working_messages = Some((agent, transcript));
+        } else {
+            self.store_transcript(agent, &transcript);
+        }
+        task
+    }
+
+    /// Saves a transcript that is not on screen, honoring the memory setting.
+    fn store_transcript(&self, agent: Uuid, transcript: &[ChatMessage]) {
+        if self
+            .agent_config
+            .agent(agent)
+            .is_some_and(|agent| agent.memory_enabled)
+        {
+            let _ = self.agent_memory.save_history(agent, transcript);
+        }
+    }
+
+    /// Keeps the run flags consistent: there is a working agent exactly while
+    /// a run is in flight, and the background transcript never outlives it.
+    fn settle_run_state(&mut self) {
+        if !self.chat_sending {
+            self.working_agent = None;
+            self.chat_activity = None;
+        } else if self.working_agent.is_none() {
+            self.chat_sending = false;
+            self.chat_activity = None;
+        }
+        if let Some((owner, _)) = &self.working_messages
+            && self.working_agent != Some(*owner)
+            && let Some((owner, transcript)) = self.working_messages.take()
+        {
+            self.store_transcript(owner, &transcript);
+        }
+    }
+
+    /// Starts a queued prompt once the previous run has finished.
+    fn start_turn(&mut self, agent: Uuid) -> Task<Message> {
+        if self.agent_config.agent(agent).is_none() {
+            return Task::none();
+        }
+        if self.chat_agent == Some(agent) {
+            self.tool_depth = 0;
+            return Task::batch([
+                self.land_chat_on_latest(),
+                self.start_interactive_reply(agent),
+            ]);
+        }
+        self.in_transcript(agent, |app| {
+            app.tool_depth = 0;
+            app.start_interactive_reply(agent)
+        })
     }
 
     fn update_inner(&mut self, message: Message) -> Task<Message> {
@@ -1489,10 +1800,6 @@ impl Notiz {
                     self.apply_snapshot(snapshot);
                     self.busy = false;
                     self.status = "Vault ready".into();
-                    // The chat scrollable may not have existed when the startup
-                    // snap ran; snap again now that the first frames are laid out.
-                    self.chat_at_bottom = true;
-                    return self.land_chat_on_latest();
                 }
                 Err(error) => {
                     self.busy = false;
@@ -1741,6 +2048,47 @@ impl Notiz {
                     };
                     self.preview_scroll_target = self.preview_ratio_for_line(sync_line);
                 }
+            }
+            Message::EditorListEnter => {
+                if self.busy {
+                    return Task::none();
+                }
+                self.last_snapshot_at = None;
+                self.capture_undo_snapshot();
+                if !editor_list_enter(&mut self.editor) {
+                    return self.update(Message::EditorAction(text_editor::Action::Edit(
+                        text_editor::Edit::Enter,
+                    )));
+                }
+                self.after_structural_edit();
+            }
+            Message::EditorBackspace => {
+                if self.busy {
+                    return Task::none();
+                }
+                let outdent = backspace_outdents_item(&self.editor);
+                if !outdent && soft_tab_before_cursor(&self.editor).is_none() {
+                    return self.update(Message::EditorAction(text_editor::Action::Edit(
+                        text_editor::Edit::Backspace,
+                    )));
+                }
+                self.last_snapshot_at = None;
+                self.capture_undo_snapshot();
+                if outdent {
+                    editor_indent(&mut self.editor, false);
+                } else {
+                    editor_soft_backspace(&mut self.editor);
+                }
+                self.after_structural_edit();
+            }
+            Message::EditorIndent(indent) => {
+                if self.busy {
+                    return Task::none();
+                }
+                self.last_snapshot_at = None;
+                self.capture_undo_snapshot();
+                editor_indent(&mut self.editor, indent);
+                self.after_structural_edit();
             }
             Message::MoveLinkSuggestion(delta) => {
                 if !self.link_suggestions.is_empty() {
@@ -2111,6 +2459,75 @@ impl Notiz {
                 }
                 Err(error) => self.status = error,
             },
+            Message::StartRename(item) => {
+                if self.busy {
+                    return Task::none();
+                }
+                self.context_menu = None;
+                self.folder_creator_open = false;
+                self.note_creator_open = false;
+                self.rename_draft = match &item {
+                    TreeItem::Folder(folder) => Path::new(folder)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(folder)
+                        .to_owned(),
+                    TreeItem::Note(id) => self
+                        .notes
+                        .iter()
+                        .find(|note| note.id == *id)
+                        .map(|note| note.title.clone())
+                        .unwrap_or_default(),
+                };
+                self.renaming = Some(item);
+                return Task::batch([
+                    iced::widget::operation::focus(rename_input_id()),
+                    iced::widget::operation::select_all(rename_input_id()),
+                ]);
+            }
+            Message::RenameDraftChanged(name) => self.rename_draft = name,
+            Message::ConfirmRename => {
+                let Some(item) = self.renaming.take() else {
+                    return Task::none();
+                };
+                let name = self.rename_draft.trim().to_owned();
+                if name.is_empty() {
+                    return Task::none();
+                }
+                match item {
+                    TreeItem::Folder(source) => {
+                        self.status = "Renaming folder…".into();
+                        let sent = source.clone();
+                        return service_task(
+                            self.services.clone(),
+                            move |services| services.rename_folder(&sent, &name),
+                            move |result| Message::TreeFolderMoved(source.clone(), result),
+                        );
+                    }
+                    TreeItem::Note(id) => {
+                        // The open note renames through its title field so the
+                        // pending body edits are saved with it.
+                        if self.active_note.as_ref().is_some_and(|note| note.id == id) {
+                            self.title = name;
+                            self.mark_dirty();
+                            return self.save_task();
+                        }
+                        self.status = "Renaming note…".into();
+                        return service_task(
+                            self.services.clone(),
+                            move |services| services.rename_note(id, &name),
+                            Message::TreeNoteRenamed,
+                        );
+                    }
+                }
+            }
+            Message::TreeNoteRenamed(result) => match result {
+                Ok(mutation) => {
+                    self.apply_snapshot(mutation.snapshot);
+                    self.status = format!("Renamed to {}", mutation.context.note.title);
+                }
+                Err(error) => self.status = error,
+            },
             Message::TreeFolderMoved(source, result) => match result {
                 Ok(mutation) => {
                     if self.selected_folder == source
@@ -2202,7 +2619,18 @@ impl Notiz {
                     Err(error) => format!("Could not save position: {error}"),
                 };
             }
+            Message::GraphQueryChanged(query) => self.graph_options.query = query,
+            Message::GraphZoom(steps) => {
+                self.graph_options.zoom_steps = self.graph_options.zoom_steps.saturating_add(steps);
+            }
+            Message::ToggleGraphOrphans => {
+                self.graph_options.hide_orphans = !self.graph_options.hide_orphans;
+                // Re-fit to what is now visible.
+                self.graph_options.zoom_steps = 0;
+                self.graph_view_revision = self.graph_view_revision.wrapping_add(1);
+            }
             Message::ResetGraphView => {
+                self.graph_options.zoom_steps = 0;
                 self.graph_view_revision = self.graph_view_revision.wrapping_add(1);
             }
             Message::Graph(graph::Message::OpenNote(id)) => {
@@ -2401,6 +2829,7 @@ impl Notiz {
             }
             Message::CloseOverlay => {
                 self.context_menu = None;
+                self.renaming = None;
                 self.routine_menu = None;
                 self.agent_menu = None;
                 self.folder_creator_open = false;
@@ -2509,14 +2938,8 @@ impl Notiz {
                     PaletteAction::OpenNote(id) => self.update(Message::OpenNote(id)),
                 };
             }
-            Message::ChatSnapFrame => {
-                self.chat_snap_frames = self.chat_snap_frames.saturating_sub(1);
-                return scroll_chat_to_bottom();
-            }
-            Message::ChatScrolled(ratio) => {
-                // Treat "near the bottom" as pinned so a trailing line or the
-                // scrollbar's own rounding doesn't unpin mid-stream.
-                self.chat_at_bottom = ratio >= 0.985;
+            Message::ChatScrolled(distance) => {
+                self.chat_at_bottom = distance <= 12.0;
             }
             Message::WindowFocus(focused) => {
                 self.window_focused = focused;
@@ -2731,6 +3154,7 @@ impl Notiz {
             Message::SetAppView(view) => {
                 let entering = view == AppView::Agents && self.app_view != AppView::Agents;
                 self.app_view = view;
+                self.observe_computer();
                 if view == AppView::Agents && self.chat_agent.is_none() {
                     self.chat_agent = self.agent_config.agents.first().map(|agent| agent.id);
                 }
@@ -2743,11 +3167,24 @@ impl Notiz {
             Message::SelectChatAgent(id) => {
                 let switched = self.chat_agent != Some(id);
                 if switched {
-                    self.chat_messages = self.agent_memory.load_history(id);
+                    let previous = self.chat_agent;
+                    let mut transcript = match self.working_messages.take() {
+                        Some((owner, messages)) if owner == id => messages,
+                        other => {
+                            self.working_messages = other;
+                            self.agent_memory.load_history(id)
+                        }
+                    };
+                    std::mem::swap(&mut self.chat_messages, &mut transcript);
+                    // Leaving an agent mid-run keeps its live transcript, so the
+                    // stream continues in the background without data loss.
+                    if let Some(previous) = previous
+                        && self.working_agent == Some(previous)
+                    {
+                        self.working_messages = Some((previous, transcript));
+                    }
                     self.chat_start =
                         chat_page_start(&self.chat_messages, self.chat_messages.len());
-                    // Abandon any in-flight stream/typewriter from the old chat.
-                    self.streaming = None;
                     self.typing = None;
                 }
                 self.chat_agent = Some(id);
@@ -2801,10 +3238,11 @@ impl Notiz {
                     return iced::widget::operation::focus(chat_input_id());
                 }
             }
-            Message::RunRoutine(id) => {
-                return self.run_routine(id);
-            }
             Message::ChatInputChanged(value) => self.chat_input = value,
+            Message::ChatEditorAction(action) => {
+                self.chat_editor.perform(action);
+                self.chat_input = self.chat_editor.text();
+            }
             Message::ToggleDictation => {
                 if self.transcribing {
                     return Task::none();
@@ -2855,7 +3293,7 @@ impl Notiz {
             }
             Message::SendChat => {
                 let prompt = self.chat_input.trim().to_owned();
-                if prompt.is_empty() || self.chat_sending {
+                if prompt.is_empty() || self.visible_chat_sending() || self.queued_send.is_some() {
                     return Task::none();
                 }
                 let Some(agent_id) = self.chat_agent else {
@@ -2871,7 +3309,9 @@ impl Notiz {
                 // approval (e.g. an email preview): drop the stale card so the
                 // model can re-draft from the refined request, and record that
                 // the user chose to adjust rather than send it.
-                if let Some(stale) = self.pending_tool.take() {
+                if greeting_reply(&prompt).is_none()
+                    && let Some(stale) = self.pending_tools.remove(&agent_id)
+                {
                     self.chat_activity = None;
                     if stale.plugin_id != "schedule_routine" {
                         // Hand edits must survive a chat refinement: the model
@@ -2894,11 +3334,59 @@ impl Notiz {
                 }
                 self.chat_messages
                     .push(ChatMessage::now(ChatRole::User, prompt));
-                self.tool_depth = 0;
                 self.persist_history(agent_id);
-                // Sending a new message re-pins the view to the bottom.
                 self.chat_at_bottom = true;
-                return Task::batch([scroll_chat_to_bottom(), self.fire_completion(agent_id)]);
+                if self.working_agent.is_some() {
+                    // Another agent is running in the background; this prompt
+                    // starts as soon as it finishes.
+                    self.queued_send = Some(agent_id);
+                    return scroll_chat_to_bottom();
+                }
+                return self.start_turn(agent_id);
+            }
+            Message::RetryChat(agent_id) => {
+                if self.can_retry_chat(agent_id) {
+                    return self.start_turn(agent_id);
+                }
+            }
+            Message::GmailMessageLoaded(agent_id, account, result) => {
+                if self.working_agent != Some(agent_id) {
+                    return Task::none();
+                }
+                self.finish_working(agent_id);
+                match result {
+                    Ok(Some((id, email))) => {
+                        let call = notiz_services::agents::ToolCall {
+                            tool: "read_email".to_owned(),
+                            account: Some(account),
+                            args: [("id".to_owned(), id)].into_iter().collect(),
+                        };
+                        let mut tool = ChatMessage::now(ChatRole::Assistant, call.to_json());
+                        tool.at = None;
+                        self.chat_messages.push(tool);
+                        self.chat_messages.push(ChatMessage::now(
+                            ChatRole::User,
+                            format!("[tool result]\n{email}"),
+                        ));
+                        self.chat_messages
+                            .push(ChatMessage::now(ChatRole::System, OPENED_EMAIL_CARD));
+                    }
+                    Ok(None) => self.chat_messages.push(ChatMessage::now(
+                        ChatRole::Assistant,
+                        "I didn't find a recent reply from that sender.",
+                    )),
+                    Err(detail) => {
+                        self.chat_response_issue = Some((
+                            agent_id,
+                            ChatResponseIssue::Interrupted {
+                                detail,
+                                retryable: true,
+                            },
+                        ));
+                    }
+                }
+                self.persist_history(agent_id);
+                return self.follow_chat_if_pinned();
             }
             Message::UseSuggestion(prompt) => {
                 self.chat_input = prompt;
@@ -2921,16 +3409,10 @@ impl Notiz {
                 }
             }
             Message::ChatStream(responder, event) => {
-                use notiz_services::agents::StreamEvent;
-                // Ignore late events for an agent whose chat is no longer open.
-                if self.chat_agent != Some(responder) {
-                    if matches!(event, StreamEvent::Done(_) | StreamEvent::Failed(_)) {
-                        self.streaming = None;
-                        self.chat_sending = false;
-                        self.chat_activity = None;
-                    }
+                if self.working_agent != Some(responder) {
                     return Task::none();
                 }
+                use notiz_services::agents::StreamEvent;
                 match event {
                     StreamEvent::Delta(delta) => {
                         let state = self.streaming.get_or_insert_with(|| StreamingReply {
@@ -2975,6 +3457,7 @@ impl Notiz {
                     }
                     StreamEvent::Done(completion) => {
                         self.chat_sending = false;
+                        self.working_agent = None;
                         self.chat_activity = None;
                         // Drop the live bubble; `apply_completion` re-adds the
                         // final text (or routes it to a tool/handoff instead).
@@ -2989,16 +3472,26 @@ impl Notiz {
                         return self.apply_completion(responder, completion, false);
                     }
                     StreamEvent::Failed(error) => {
-                        self.chat_sending = false;
-                        self.chat_activity = None;
+                        if self.working_agent == Some(responder) {
+                            self.chat_sending = false;
+                            self.working_agent = None;
+                            self.chat_activity = None;
+                        }
                         if let Some(state) = self.streaming.take()
                             && let Some(index) = state.bubble
                             && index < self.chat_messages.len()
                         {
                             self.chat_messages.remove(index);
                         }
+                        self.chat_response_issue = Some((
+                            responder,
+                            ChatResponseIssue::Interrupted {
+                                detail: error.clone(),
+                                retryable: true,
+                            },
+                        ));
                         self.status = error;
-                        return Task::none();
+                        return self.follow_chat_if_pinned();
                     }
                 }
             }
@@ -3035,6 +3528,7 @@ impl Notiz {
             }
             Message::TeammateReplied(result) => {
                 self.chat_sending = false;
+                self.working_agent = None;
                 self.chat_activity = None;
                 let Some(mut delegation) = self.delegation.take() else {
                     return Task::none();
@@ -3042,11 +3536,28 @@ impl Notiz {
                 let completion = match result {
                     Ok(completion) => completion,
                     Err(error) => {
-                        self.status = error;
-                        return Task::none();
+                        // Never fail silently: hand the failure back to the lead
+                        // so it tells the user instead of going quiet.
+                        self.status = error.clone();
+                        let name = self
+                            .agent_config
+                            .agent(delegation.teammate)
+                            .map(|a| a.name.clone())
+                            .unwrap_or_else(|| "The teammate".to_owned());
+                        let lead = delegation.lead;
+                        self.chat_messages.push(ChatMessage::now(
+                            ChatRole::User,
+                            format!(
+                                "[teammate reply]\n({name} could not answer: {}. Tell the user \
+                                 briefly; do not call {name} again for this request.)",
+                                truncate_inline(&error, 200)
+                            ),
+                        ));
+                        self.persist_history(lead);
+                        return self.fire_completion(lead);
                     }
                 };
-                let reply = completion.content;
+                let mut reply = completion.content;
 
                 // The teammate may want to use its own tools (search email, read
                 // notes, …). Run reads immediately and loop; this is why a
@@ -3061,8 +3572,48 @@ impl Notiz {
                         self.delegation = Some(delegation);
                         return task;
                     }
-                    // Not a runnable read tool: record the failure and let the
-                    // teammate try again (bounded by tool_depth below).
+                    // Tool budget used up: ask once for a final answer from what
+                    // it already has, instead of passing raw tool JSON upstream.
+                    if delegation.tool_depth == TEAMMATE_TOOL_BUDGET + 1 {
+                        delegation
+                            .history
+                            .push(ChatMessage::now(ChatRole::User, TEAMMATE_BUDGET_NOTE));
+                        self.delegation = Some(delegation);
+                        return self.fire_teammate();
+                    }
+                    // Whatever else, the lead only ever sees prose.
+                    reply = prose_without_tool_call(&reply);
+                }
+
+                // Like the lead's own loop: a teammate that only announces a
+                // lookup, or claims its tools are unavailable without trying,
+                // is nudged once to actually call the tool.
+                let promised = promised_tool_action(&reply);
+                if (promised || claims_tools_unavailable(&reply))
+                    && !exchange_had_tool_failure(&delegation.history)
+                    && delegation.tool_depth < 6
+                    && self
+                        .agent_config
+                        .agent(delegation.teammate)
+                        .and_then(|agent| self.tools_prompt_for(agent))
+                        .is_some()
+                {
+                    delegation
+                        .history
+                        .push(ChatMessage::now(ChatRole::Assistant, reply.clone()));
+                    delegation.history.push(ChatMessage::now(
+                        ChatRole::User,
+                        if promised {
+                            TOOL_ACTION_NUDGE
+                        } else {
+                            TOOLS_AVAILABLE_NUDGE
+                        },
+                    ));
+                    delegation.tool_depth += 1;
+                    self.delegation = Some(delegation);
+                    let task = self.fire_teammate();
+                    self.chat_activity = Some("Calling teammate…".to_owned());
+                    return task;
                 }
 
                 // Prose answer: save to the teammate's own history (so its chat
@@ -3089,7 +3640,6 @@ impl Notiz {
                 return Task::batch([scroll_chat_to_bottom(), self.fire_completion(lead)]);
             }
             Message::TeammateToolFinished(result) => {
-                self.chat_sending = false;
                 let Some(mut delegation) = self.delegation.take() else {
                     return Task::none();
                 };
@@ -3103,6 +3653,17 @@ impl Notiz {
                 ));
                 self.delegation = Some(delegation);
                 return self.fire_teammate();
+            }
+            Message::NotificationShown(agent_id, title, body) => {
+                self.chat_messages.push(ChatMessage {
+                    role: ChatRole::System,
+                    content: notification_record(&title, &body),
+                    at: Some(chrono::Utc::now().timestamp()),
+                    usage: None,
+                });
+                self.persist_history(agent_id);
+                self.finish_working(agent_id);
+                return self.follow_chat_if_pinned();
             }
             Message::ToolFinished(agent_id, result) => {
                 // A successfully sent email leaves a collapsible record in the
@@ -3141,7 +3702,7 @@ impl Notiz {
                 return self.fire_completion(agent_id);
             }
             Message::DraftField(key, value) => {
-                if let Some(pending) = self.pending_tool.as_mut() {
+                if let Some(pending) = self.visible_pending_mut() {
                     pending.call.args.insert(key.to_owned(), value);
                     pending.edited = true;
                 }
@@ -3149,16 +3710,16 @@ impl Notiz {
             Message::DraftBodyAction(action) => {
                 let edit = action.is_edit();
                 self.draft_body.perform(action);
-                if edit && let Some(pending) = self.pending_tool.as_mut() {
-                    let body = self.draft_body.text();
+                let text = self.draft_body.text();
+                if edit && let Some(pending) = self.visible_pending_mut() {
                     // `text()` adds a trailing newline; keep the body as typed.
-                    let body = body.strip_suffix('\n').unwrap_or(&body).to_owned();
+                    let body = text.strip_suffix('\n').unwrap_or(&text).to_owned();
                     pending.call.args.insert("body".to_owned(), body);
                     pending.edited = true;
                 }
             }
             Message::ApproveTool => {
-                if let Some(pending) = self.pending_tool.take() {
+                if let Some(pending) = self.take_visible_pending() {
                     if pending.plugin_id == "schedule_routine" {
                         return self.save_routine_from(pending);
                     }
@@ -3178,7 +3739,7 @@ impl Notiz {
                 }
             }
             Message::RejectTool => {
-                if let Some(pending) = self.pending_tool.take() {
+                if let Some(pending) = self.take_visible_pending() {
                     self.chat_messages.push(ChatMessage {
                         role: ChatRole::User,
                         content: TOOL_DECLINED.to_owned(),
@@ -3197,8 +3758,11 @@ impl Notiz {
             Message::ClearChat => {
                 self.chat_messages.clear();
                 self.chat_start = chat_page_start(&self.chat_messages, self.chat_messages.len());
-                self.pending_tool = None;
+                let _ = self.take_visible_pending();
                 self.chat_activity = None;
+                if let Some(agent) = self.chat_agent {
+                    self.clear_chat_issue(agent);
+                }
                 self.expanded_handoffs.clear();
                 if let Some(id) = self.chat_agent {
                     let _ = self.agent_memory.save_history(id, &[]);
@@ -3291,13 +3855,9 @@ impl Notiz {
             }
             Message::AgentPanelTab(tab) => {
                 self.agent_tab = tab;
-                match tab {
-                    AgentPanelTab::Files => return self.load_agent_files(),
-                    // The Computer tab shows a live preview, so start the stream.
-                    AgentPanelTab::Computer if self.agent_has_computer() => {
-                        return self.update(Message::ComputerOpen);
-                    }
-                    _ => {}
+                self.observe_computer();
+                if tab == AgentPanelTab::Files {
+                    return self.load_agent_files();
                 }
             }
             Message::AgentFilesLoaded(files) => self.agent_files = files,
@@ -3323,18 +3883,13 @@ impl Notiz {
                     agent.enabled_plugins = enabled;
                     self.persist_agents();
                 }
-                // Switching off only hides it: the browser may be shared with
-                // other agents (Stop is explicit, in the Computer tab).
-                return self.update(if on {
-                    Message::ComputerOpen
-                } else {
-                    Message::ComputerHide
-                });
+                self.observe_computer();
             }
             Message::ComputerExpand(expanded) => {
                 self.computer.expanded = expanded;
                 if !expanded {
                     self.computer.control = false;
+                    self.observe_computer();
                 }
             }
             Message::AgentEditorTogglePrivateComputer(enabled) => {
@@ -3343,47 +3898,38 @@ impl Notiz {
                     editor.dirty = true;
                 }
             }
-            Message::ComputerOpen => {
-                let Some(agent) = self.chat_agent.and_then(|id| self.agent_config.agent(id)) else {
-                    return Task::none();
-                };
-                let profile = computer_profile(agent);
-                if self.computer.profile.as_deref() != Some(profile.as_str()) {
-                    self.computer = ComputerView {
-                        profile: Some(profile),
-                        ..ComputerView::default()
-                    };
-                }
-            }
-            Message::ComputerHide => {
-                self.computer.profile = None;
-                self.computer.control = false;
-                self.computer.input = None;
-            }
-            Message::ComputerStop => {
-                let Some(profile) = self.computer.profile.take().or_else(|| {
-                    self.chat_agent
-                        .and_then(|id| self.agent_config.agent(id))
-                        .map(computer_profile)
-                }) else {
-                    return Task::none();
-                };
-                self.computer = ComputerView::default();
-                return Task::perform(
-                    async move { notiz_services::computer::stop(&profile).await },
-                    |result| Message::ComputerStopped(result.map_err(|e| e.to_string())),
-                );
-            }
-            Message::ComputerStopped(result) => {
+            Message::ComputerOpen => return self.start_computer(true),
+            Message::ComputerStarted(session, result) if self.computer.session == session => {
+                self.computer.starting = false;
                 if let Err(error) = result {
                     self.computer.error = Some(error);
                 }
             }
-            Message::ComputerRetry => {
-                self.computer.error = None;
-                self.computer.session = self.computer.session.wrapping_add(1);
+            Message::ComputerStop => {
+                let Some(profile) = self.computer.profile.clone() else {
+                    return Task::none();
+                };
+                self.computer.stopping = true;
+                let session = self.computer.session;
+                return Task::perform(
+                    async move { notiz_services::computer::stop(&profile).await },
+                    move |result| {
+                        Message::ComputerStopped(session, result.map_err(|e| e.to_string()))
+                    },
+                );
             }
-            Message::ComputerEvent(event) => {
+            Message::ComputerStopped(session, result) if self.computer.session == session => {
+                self.computer.stopping = false;
+                if let Err(error) = result {
+                    self.computer.error = Some(error);
+                }
+            }
+            Message::ComputerRetry => return self.start_computer(false),
+            Message::ComputerStarted(..) | Message::ComputerStopped(..) => {}
+            Message::ComputerEvent(session, event) => {
+                if self.computer.session != session {
+                    return Task::none();
+                }
                 use notiz_services::computer::ViewEvent;
                 match event {
                     ViewEvent::Ready(tx) => {
@@ -3415,7 +3961,17 @@ impl Notiz {
                         }
                         self.computer.url = url;
                     }
+                    ViewEvent::Standby => {
+                        self.computer.control = false;
+                        self.computer.input = None;
+                        self.computer.frame = None;
+                        self.computer.frame_allocation = None;
+                        self.computer.frame_pending = None;
+                        self.computer.url.clear();
+                        self.computer.url_input.clear();
+                    }
                     ViewEvent::Error(error) => {
+                        self.computer.control = false;
                         self.computer.input = None;
                         self.computer.error = Some(error);
                     }
@@ -3622,6 +4178,7 @@ impl Notiz {
             }
             Message::DeleteAgent(id) => {
                 self.agent_config.agents.retain(|agent| agent.id != id);
+                self.pending_tools.remove(&id);
                 let _ = self.agent_memory.forget(id);
                 if self.chat_agent == Some(id) {
                     self.chat_agent = self.agent_config.agents.first().map(|agent| agent.id);
@@ -3646,6 +4203,7 @@ impl Notiz {
                 // editor itself is kept alive so the panel can animate out; the
                 // tick drops it once the animated width reaches zero.
                 self.commit_dirty_editor();
+                self.observe_computer();
             }
             Message::OpenNewAgent => self.new_agent = Some(NewAgentDraft::default()),
             Message::CancelNewAgent => self.new_agent = None,
@@ -4008,14 +4566,310 @@ impl Notiz {
             .collect()
     }
 
+    fn finish_working(&mut self, agent_id: Uuid) {
+        if self.working_agent == Some(agent_id) {
+            self.working_agent = None;
+            self.chat_sending = false;
+            self.chat_activity = None;
+        }
+    }
+
+    fn clear_chat_issue(&mut self, agent_id: Uuid) {
+        if self
+            .chat_response_issue
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == agent_id)
+        {
+            self.chat_response_issue = None;
+        }
+    }
+
+    /// Opens a requested message directly; list searches still let the model summarize.
+    fn direct_email_lookup(&mut self, agent_id: Uuid, prompt: &str) -> Option<Task<Message>> {
+        let (query, mode) = Self::direct_email_query(prompt)?;
+        let agent = self.agent_config.agent(agent_id)?;
+        if !agent
+            .enabled_plugins
+            .iter()
+            .any(|plugin| plugin == plugins::GMAIL_ID)
+        {
+            return None;
+        }
+        let state = self.agent_config.plugin(plugins::GMAIL_ID)?;
+        let spec = plugins::spec(plugins::GMAIL_ID)?;
+        if !state.is_ready(&spec) || state.accounts.len() != 1 {
+            return None;
+        }
+        let account = state.accounts.first()?;
+        if mode == DirectEmailMode::LatestReply {
+            let config = spec.oauth_config(state)?;
+            let account_id = account.id;
+            let account_label = account.label.clone();
+            self.clear_chat_issue(agent_id);
+            self.chat_sending = true;
+            self.working_agent = Some(agent_id);
+            self.chat_activity = Some("Consulting Gmail…".to_owned());
+            self.chat_anim = 0;
+            return Some(Task::perform(
+                async move {
+                    tokio::time::timeout(
+                        Duration::from_secs(60),
+                        notiz_services::google::latest_email_reply(&config, account_id, &query),
+                    )
+                    .await
+                    .map_err(|_| "Gmail lookup timed out.".to_owned())?
+                    .map_err(|error| match error {
+                        notiz_services::agents::AgentError::Api { status: 401, .. }
+                        | notiz_services::agents::AgentError::Config(_) => {
+                            "Gmail authorization failed. Reconnect the account in Settings."
+                                .to_owned()
+                        }
+                        notiz_services::agents::AgentError::Api { status: 403, .. } => {
+                            "Gmail denied permission to read this account (HTTP 403).".to_owned()
+                        }
+                        notiz_services::agents::AgentError::Api { status, .. } => {
+                            format!("Gmail lookup failed (HTTP {status}).")
+                        }
+                        _ => "Gmail lookup could not complete. Check your connection and retry."
+                            .to_owned(),
+                    })
+                },
+                move |result| Message::GmailMessageLoaded(agent_id, account_label.clone(), result),
+            ));
+        }
+        let call = notiz_services::agents::ToolCall {
+            tool: "search_email".to_owned(),
+            account: Some(account.label.clone()),
+            args: [
+                ("query".to_owned(), query),
+                ("max".to_owned(), "5".to_owned()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        self.clear_chat_issue(agent_id);
+        self.chat_anim = 0;
+        self.handle_tool_reply(agent_id, &call.to_json())
+    }
+
+    fn start_interactive_reply(&mut self, agent_id: Uuid) -> Task<Message> {
+        let prompt = self
+            .chat_messages
+            .iter()
+            .rev()
+            .find(|message| message.role == ChatRole::User && !is_internal_message(message))
+            .map(|message| message.content.clone());
+        if let Some(prompt) = prompt {
+            // A standalone greeting is not permission to resume a previous
+            // task from history. Reply without exposing any tools to a model.
+            if let Some(reply) = greeting_reply(&prompt) {
+                self.clear_chat_issue(agent_id);
+                self.typing = None;
+                self.chat_messages
+                    .push(ChatMessage::now(ChatRole::Assistant, reply));
+                self.persist_history(agent_id);
+                return self.follow_chat_if_pinned();
+            }
+            if let Some(card) = latest_email_followup_card(&self.chat_messages, &prompt) {
+                self.clear_chat_issue(agent_id);
+                self.typing = None;
+                // Received email cards are expanded when absent from this set.
+                self.expanded_handoffs.remove(&card);
+                self.chat_start = self.chat_start.min(card);
+                self.chat_messages.push(ChatMessage::now(
+                    ChatRole::Assistant,
+                    "A última resposta está no card acima.",
+                ));
+                self.persist_history(agent_id);
+                return self.follow_chat_if_pinned();
+            }
+            if let Some(task) = self.direct_email_lookup(agent_id, &prompt) {
+                return task;
+            }
+        }
+        self.fire_completion(agent_id)
+    }
+
+    /// Only match standalone read requests. A first-word guess could silently
+    /// turn a draft, a quoted message or a compound request into a mailbox read.
+    fn direct_email_query(prompt: &str) -> Option<(String, DirectEmailMode)> {
+        let prompt = prompt.trim();
+        if prompt.len() > 200 || prompt.contains(['\n', '\r']) {
+            return None;
+        }
+        let lower = prompt.trim_end_matches(['?', '.', '!']).to_lowercase();
+        let lower = [", por favor", " por favor", ", please", " please"]
+            .iter()
+            .find_map(|suffix| lower.strip_suffix(suffix))
+            .unwrap_or(&lower)
+            .trim_end();
+        let (request, date) = if let Some(request) = lower
+            .strip_suffix(" hoje")
+            .or_else(|| lower.strip_suffix(" today"))
+        {
+            (request, Some(chrono::Local::now().date_naive()))
+        } else if let Some(request) = lower
+            .strip_suffix(" ontem")
+            .or_else(|| lower.strip_suffix(" yesterday"))
+        {
+            (request, chrono::Local::now().date_naive().pred_opt())
+        } else {
+            (lower, None)
+        };
+        let sender_after = |rest: &'_ str| {
+            // Return the matched preposition, then strip it from the original slice.
+            ["da ", "do ", "de ", "das ", "dos "]
+                .into_iter()
+                .find(|prefix| rest.starts_with(prefix))
+        };
+        let latest_sender = [
+            "quero ver o último e-mail ",
+            "quero ver o ultimo e-mail ",
+            "quero ver o último email ",
+            "quero ver o ultimo email ",
+            "quero ver a última mensagem ",
+            "quero ver a ultima mensagem ",
+        ]
+        .into_iter()
+        .find_map(|prefix| {
+            let rest = request.strip_prefix(prefix)?;
+            rest.strip_prefix(sender_after(rest)?)
+        })
+        .or_else(|| request.strip_prefix("show me the latest email from "));
+        let reply_sender = [
+            "quero ver a resposta do último e-mail ",
+            "quero ver a resposta do ultimo e-mail ",
+            "quero ver a resposta do último email ",
+            "quero ver a resposta do ultimo email ",
+            "quero ver a resposta ",
+            "mostre a última resposta ",
+        ]
+        .into_iter()
+        .find_map(|prefix| {
+            let rest = request.strip_prefix(prefix)?;
+            rest.strip_prefix(sender_after(rest)?)
+        })
+        .or_else(|| request.strip_prefix("show me the latest reply from "));
+        let (sender, mode) = if let Some(sender) = reply_sender.or(latest_sender) {
+            (sender, DirectEmailMode::LatestReply)
+        } else {
+            let sender = [
+                " me mandou mais algum email",
+                " me mandou mais algum e-mail",
+                " me mandou algum email",
+                " me mandou algum e-mail",
+            ]
+            .iter()
+            .find_map(|suffix| request.strip_suffix(suffix))
+            .map(|name| {
+                name.strip_prefix("a ")
+                    .or_else(|| name.strip_prefix("o "))
+                    .unwrap_or(name)
+            })
+            .or_else(|| {
+                request
+                    .strip_prefix("quais mensagens da ")
+                    .and_then(|s| s.strip_suffix(" chegaram"))
+            })
+            .or_else(|| {
+                [
+                    "busque os emails de ",
+                    "busque os e-mails de ",
+                    "search for emails from ",
+                ]
+                .iter()
+                .find_map(|prefix| request.strip_prefix(prefix))
+            })?;
+            (sender, DirectEmailMode::Search)
+        };
+        let sender = sender.trim();
+        // Keep this a single Gmail sender operand, not an arbitrary query.
+        if sender.is_empty()
+            || sender.split_whitespace().count() > 3
+            || !sender
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '@' | '.' | '_' | '+' | '-'))
+            || sender.split_whitespace().any(|word| {
+                matches!(
+                    word,
+                    "não" | "nao" | "not" | "ela" | "ele" | "they" | "she" | "he" | "e" | "and"
+                )
+            })
+        {
+            return None;
+        }
+        let mut query = format!("from:\"{sender}\" -in:sent");
+        if let Some(date) = date {
+            use chrono::TimeZone;
+            let midnight = |day: chrono::NaiveDate| {
+                chrono::Local
+                    .from_local_datetime(&day.and_hms_opt(0, 0, 0)?)
+                    .earliest()
+                    .map(|at| at.timestamp())
+            };
+            let from = midnight(date)?;
+            let to = midnight(date.succ_opt()?)?;
+            query.push_str(&format!(" after:{from} before:{to}"));
+        }
+        Some((query, mode))
+    }
+
+    fn can_retry_chat(&self, agent_id: Uuid) -> bool {
+        self.chat_agent == Some(agent_id)
+            && self.working_agent.is_none()
+            && self.queued_send.is_none()
+            && self.visible_pending().is_none()
+            && self
+                .chat_response_issue
+                .as_ref()
+                .is_some_and(|(owner, issue)| {
+                    *owner == agent_id
+                        && matches!(
+                            issue,
+                            ChatResponseIssue::Interrupted {
+                                retryable: true,
+                                ..
+                            }
+                        )
+                })
+            && current_exchange_start(&self.chat_messages)
+                .is_some_and(|start| self.chat_messages[start + 1..].is_empty())
+            && !self.is_routine_run()
+    }
+
+    fn visible_chat_sending(&self) -> bool {
+        self.chat_sending && self.working_agent == self.chat_agent
+    }
+
+    fn agent_is_working(&self, agent_id: Uuid) -> bool {
+        // Both must agree: every path that finishes a run clears
+        // `chat_sending`, so a stale `working_agent` can never stick.
+        self.chat_sending && self.working_agent == Some(agent_id)
+    }
+
+    fn agent_activity_label(&self, agent_id: Uuid) -> Option<String> {
+        if !self.agent_is_working(agent_id) {
+            return None;
+        }
+        Some(
+            self.chat_activity
+                .clone()
+                .unwrap_or_else(|| "Thinking…".to_owned()),
+        )
+    }
+
     /// A one-line preview of an agent's last reply, for the rail cards. If the
     /// agent's latest turn is a tool call, shows a friendly "Using <tool>…"
     /// instead of the raw JSON; otherwise strips markdown so the card shows
     /// clean prose, not raw syntax.
     fn agent_preview(&self, agent_id: Uuid) -> String {
         let history = self.agent_memory.load_history(agent_id);
-        // If the most recent assistant turn is a tool call, surface the action.
-        if let Some(last) = history.iter().rev().find(|m| m.role == ChatRole::Assistant)
+        // If the most recent assistant turn is a tool call, surface the action —
+        // but only while a run is live. A saved history can end on a tool call
+        // that never finished (app closed mid-routine, request dropped); that
+        // must not read as "still running" forever.
+        if self.agent_is_working(agent_id)
+            && let Some(last) = history.iter().rev().find(|m| m.role == ChatRole::Assistant)
             && let Some(call) = notiz_services::agents::parse_tool_call(&last.content)
         {
             return format!("Using {}…", call.tool.replace('_', " "));
@@ -4137,12 +4991,9 @@ impl Notiz {
             .is_some_and(|message| message.content.starts_with("[routine:"))
     }
 
-    /// Jumps to the newest message of a chat that was just (re)built. The snap
-    /// is repeated on the next frame because a freshly created scrollable has
-    /// no layout yet (a single snap then lands on the oldest message).
+    /// Reset the bottom-anchored log on an intentional conversation change.
     fn land_chat_on_latest(&mut self) -> Task<Message> {
         self.chat_at_bottom = true;
-        self.chat_snap_frames = 3;
         scroll_chat_to_bottom()
     }
 
@@ -4176,22 +5027,22 @@ impl Notiz {
         // doesn't appear to freeze.
         if is_silent_reply(&reply) {
             if self.is_routine_run() {
-                let mut message = ChatMessage::now(ChatRole::Assistant, "[NO_UPDATE]");
+                // Keep the run in persisted history for deduplication/context, but
+                // never render or expose the marker in the conversation.
+                let mut message = ChatMessage::now(ChatRole::Assistant, "");
                 message.usage = usage;
                 self.chat_messages.push(message);
                 self.persist_history(responder);
                 return Task::none();
             }
-            let salvaged = reply
-                .trim()
-                .strip_prefix("[NO_UPDATE]")
-                .unwrap_or("")
-                .trim();
-            let shown = if salvaged.is_empty() {
-                "I didn't find anything new.".to_owned()
-            } else {
-                salvaged.to_owned()
-            };
+            let shown = reply.replace("[NO_UPDATE]", "").trim().to_owned();
+            if shown.is_empty() {
+                let mut message = ChatMessage::now(ChatRole::Assistant, "");
+                message.usage = usage;
+                self.chat_messages.push(message);
+                self.persist_history(responder);
+                return Task::none();
+            }
             let mut message = ChatMessage::now(ChatRole::Assistant, shown);
             message.usage = usage;
             self.chat_messages.push(message);
@@ -4202,17 +5053,25 @@ impl Notiz {
         if let Some(task) = self.handle_tool_reply(responder, &reply) {
             return task;
         }
-        // An explicit "full email" request must never be answered from a Gmail
-        // preview. If the model gives up without calling read_email, recover the
-        // best id from the recent search result and run the read deterministically.
-        if let Some(task) = self.retry_full_email_read(responder, &reply) {
+        // Recover a missed read when the user asks for the full email and the
+        // conversation identifies the message unambiguously.
+        if !reply.trim_start().starts_with('@')
+            && let Some(task) = self.retry_full_email_read(responder)
+        {
             return task;
         }
-        // Models copy old failures still in the history ("account disconnected",
-        // "tool unavailable") and answer without even trying the tool. When the
-        // agent does have tools, drop that claim and nudge it once to call one.
-        if claims_tools_unavailable(&reply)
-            && !exchange_had_tool_failure(&self.chat_messages)
+        // A final reply can promise another step without emitting a tool call.
+        // Retry once; if the model still only promises, say nothing is running.
+        let promised_action = promised_tool_action(&reply);
+        let claims_unavailable = claims_tools_unavailable(&reply);
+        // A false "no access" right after the soft nudge gets one firm retry,
+        // unless a tool really failed in this exchange.
+        let second_chance = claims_unavailable
+            && exchange_nudged_without_failure(&self.chat_messages)
+            && !self.is_routine_run();
+        if (promised_action || claims_unavailable)
+            && (!exchange_had_tool_failure(&self.chat_messages) || second_chance)
+            && (!promised_action || (!self.is_routine_run() && self.tool_depth < 6))
             && self
                 .agent_config
                 .agent(responder)
@@ -4221,12 +5080,20 @@ impl Notiz {
         {
             self.chat_messages.push(ChatMessage {
                 role: ChatRole::User,
-                content: TOOLS_AVAILABLE_NUDGE.to_owned(),
+                content: if claims_unavailable {
+                    TOOLS_AVAILABLE_NUDGE.to_owned()
+                } else {
+                    TOOL_ACTION_NUDGE.to_owned()
+                },
                 at: None,
                 usage: None,
             });
             self.persist_history(responder);
-            return self.fire_completion(responder);
+            let task = self.fire_completion(responder);
+            if promised_action && self.visible_chat_sending() {
+                self.chat_activity = Some("Checking the next step…".to_owned());
+            }
+            return task;
         }
         // If this agent may delegate and its whole reply is a `@teammate …`
         // handoff, run that teammate and fold its answer back to this (lead)
@@ -4245,6 +5112,9 @@ impl Notiz {
                 scroll_chat_to_bottom(),
                 self.delegate_to(responder, target, instruction),
             ]);
+        }
+        if promised_action && !self.is_routine_run() {
+            self.chat_response_issue = Some((responder, ChatResponseIssue::ActionNotRun));
         }
         let mut message = ChatMessage::now(ChatRole::Assistant, reply.clone());
         message.usage = usage;
@@ -4269,8 +5139,19 @@ impl Notiz {
         let Some(agent) = self.agent_config.agent(agent_id).cloned() else {
             return Task::none();
         };
+        self.clear_chat_issue(agent_id);
+        self.chat_sending = true;
+        self.working_agent = Some(agent_id);
+        self.chat_activity = None;
         let Some(provider) = self.agent_config.provider(agent.provider_id).cloned() else {
-            self.status = "This agent has no provider".into();
+            self.chat_response_issue = Some((
+                agent_id,
+                ChatResponseIssue::Interrupted {
+                    detail: "No provider is configured for this agent.".to_owned(),
+                    retryable: false,
+                },
+            ));
+            self.working_agent = None;
             return Task::none();
         };
         let memory = if agent.memory_enabled {
@@ -4319,6 +5200,20 @@ impl Notiz {
         // Tool results are injected as User turns; look past them to determine
         // whether this completion still belongs to a scheduled run.
         let routine_run = self.is_routine_run();
+        // The model has no clock: without this it treats dates from old
+        // messages as "today".
+        let now = chrono::Local::now();
+        messages.push(ChatMessage::now(
+            ChatRole::System,
+            format!(
+                "Current local date and time: {} ({}). Resolve \"today\", \"tomorrow\" and \
+                 weekdays from this, never from dates in earlier messages. If a tool fails, say \
+                 so plainly and do not present older results from the chat history as current \
+                 data.",
+                now.format("%A, %Y-%m-%d %H:%M"),
+                now.format("%:z")
+            ),
+        ));
         if routine_run {
             let title = routine_title(&self.chat_messages).unwrap_or_default();
             messages.push(ChatMessage::now(
@@ -4477,42 +5372,44 @@ impl Notiz {
         notiz_services::agents::tools_prompt(&tools, &accounts, &routines)
     }
 
-    /// Recovers an explicit full-email request when the model answers without
-    /// calling Gmail. This is deterministic and one-shot.
-    fn retry_full_email_read(&mut self, agent_id: Uuid, reply: &str) -> Option<Task<Message>> {
-        let request = self
-            .chat_messages
-            .iter()
-            .rev()
-            .find(|message| message.role == ChatRole::User && !is_internal_message(message))?;
-        if !asks_for_full_email(&request.content)
-            || reply.contains("\"tool\":\"read_email\"")
+    /// Run at most one fallback Gmail read per interactive exchange. Reuse the
+    /// account from the lookup, not the first account in a multi-account setup.
+    fn retry_full_email_read(&mut self, agent_id: Uuid) -> Option<Task<Message>> {
+        if self.is_routine_run() || self.tool_depth >= 6 {
+            return None;
+        }
+        let start = current_exchange_start(&self.chat_messages)?;
+        if !asks_for_full_email(&self.chat_messages[start].content)
             || current_exchange_has_read_email(&self.chat_messages)
         {
             return None;
         }
         let agent = self.agent_config.agent(agent_id)?;
+        let state = self.agent_config.plugin(plugins::GMAIL_ID)?;
         if !agent
             .enabled_plugins
             .iter()
             .any(|id| id == plugins::GMAIL_ID)
-            || !self
-                .agent_config
-                .ready_plugins()
-                .iter()
-                .any(|id| id == plugins::GMAIL_ID)
+            || !state.is_ready(&plugins::spec(plugins::GMAIL_ID)?)
         {
             return None;
         }
-        let state = self.agent_config.plugin(plugins::GMAIL_ID)?;
-        let account = state.accounts.first()?.clone();
-        let id = latest_email_id_before_current_exchange(&self.chat_messages)?;
+        let (id, label) = latest_email_for_full_read(&self.chat_messages, start)?;
+        let account = match label {
+            Some(label) => state
+                .accounts
+                .iter()
+                .find(|account| account.label.eq_ignore_ascii_case(&label))?,
+            None => match state.accounts.as_slice() {
+                [account] => account,
+                _ => return None,
+            },
+        };
         let call = notiz_services::agents::ToolCall {
             tool: "read_email".to_owned(),
-            account: Some(account.label),
+            account: Some(account.label.clone()),
             args: [("id".to_owned(), id)].into_iter().collect(),
         };
-        self.persist_history(agent_id);
         self.handle_tool_reply(agent_id, &call.to_json())
     }
 
@@ -4520,19 +5417,33 @@ impl Notiz {
     /// being run (read) or when an approval card is shown (write); `None` means
     /// the reply is ordinary prose to display.
     fn handle_tool_reply(&mut self, agent_id: Uuid, reply: &str) -> Option<Task<Message>> {
+        let read_only = current_request_is_read_only_email(&self.chat_messages);
         let (call, recovered_email) =
             if let Some(call) = notiz_services::agents::parse_tool_call(reply) {
                 (call, false)
             } else {
+                // A displayed email may look exactly like a draft. Never turn
+                // read-only prose into an approval card.
+                if read_only {
+                    return None;
+                }
                 let call = notiz_services::agents::parse_email_draft(reply)?;
-                // Some local models follow the email-writing instruction in prose
-                // instead of emitting JSON. Normalize that draft into the same
-                // approval path; it is still never sent without clicking Send.
                 (call, true)
             };
+        if call.tool == "send_email" && read_only {
+            self.finish_working(agent_id);
+            self.chat_messages.push(ChatMessage::now(
+                ChatRole::Assistant,
+                "No email was sent — this request only asked to read email.",
+            ));
+            self.persist_history(agent_id);
+            return Some(self.follow_chat_if_pinned());
+        }
         // Record the intent internally. A recovered prose draft is normalized to
-        // JSON so the full prose is not duplicated above the approval card.
-        let at = if recovered_email {
+        // JSON so the full prose is not duplicated above the approval card. A
+        // routine run is silent until it has a result, so its lead-in is dropped.
+        let bare_call = recovered_email || self.is_routine_run();
+        let at = if bare_call {
             None
         } else {
             notiz_services::agents::tool_call_preamble(reply)
@@ -4540,7 +5451,7 @@ impl Notiz {
         };
         self.chat_messages.push(ChatMessage {
             role: ChatRole::Assistant,
-            content: if recovered_email {
+            content: if bare_call {
                 call.to_json()
             } else {
                 reply.to_owned()
@@ -4577,16 +5488,28 @@ impl Notiz {
                 self.chat_sending = false;
                 return Some(Task::none());
             }
+            let notify_summary = summary.clone();
+            let notify_body = body.clone();
             return Some(Task::perform(
                 async move {
-                    notiz_services::notify::notify_agent(&name, &icon, &color, &summary, &body)
-                        .await
+                    notiz_services::notify::notify_agent(
+                        &name,
+                        &icon,
+                        &color,
+                        &notify_summary,
+                        &notify_body,
+                    )
+                    .await
                 },
                 move |result| {
-                    Message::ToolFinished(
-                        agent_id,
-                        result.map(|()| "Notification shown.".to_owned()),
-                    )
+                    if result.is_ok() {
+                        Message::NotificationShown(agent_id, summary.clone(), body.clone())
+                    } else {
+                        Message::ToolFinished(
+                            agent_id,
+                            result.map(|()| "Notification failed.".to_owned()),
+                        )
+                    }
                 },
             ));
         }
@@ -4621,14 +5544,17 @@ impl Notiz {
         // recurring prompt. Show the approval card and let ApproveTool persist it.
         if call.tool == "schedule_routine" {
             self.chat_sending = false;
-            self.pending_tool = Some(PendingTool {
+            self.pending_tools.insert(
                 agent_id,
-                plugin_id: "schedule_routine".to_owned(),
-                account_id: Uuid::nil(),
-                account_label: String::new(),
-                call,
-                edited: false,
-            });
+                PendingTool {
+                    agent_id,
+                    plugin_id: "schedule_routine".to_owned(),
+                    account_id: Uuid::nil(),
+                    account_label: String::new(),
+                    call,
+                    edited: false,
+                },
+            );
             return Some(Task::none());
         }
 
@@ -4673,8 +5599,16 @@ impl Notiz {
                 edited: false,
             };
             if write {
+                // Brain writes skip the card only when the user explicitly said
+                // so in this exchange ("salva sem confirmar", "no need to ask").
+                if spec.id == plugins::BRAIN_ID
+                    && current_exchange_start(&self.chat_messages)
+                        .is_some_and(|i| skips_confirmation(&self.chat_messages[i].content))
+                {
+                    return Some(self.execute_tool(pending));
+                }
                 self.chat_sending = false;
-                self.pending_tool = Some(pending);
+                self.pending_tools.insert(agent_id, pending);
                 return Some(Task::none());
             }
             self.tool_depth += 1;
@@ -4780,8 +5714,12 @@ impl Notiz {
             // Write tools wait for the user's Approve in the chat. Email drafts
             // load into the inline editor so the user can tweak them in place.
             self.chat_sending = false;
-            self.draft_body = text_editor::Content::with_text(pending.call.arg("body"));
-            self.pending_tool = Some(pending);
+            // The draft editor loads these args once this agent's chat is shown.
+            if Some(pending.agent_id) == self.chat_agent {
+                self.draft_body = text_editor::Content::with_text(pending.call.arg("body"));
+                self.draft_owner = Some(pending.agent_id);
+            }
+            self.pending_tools.insert(pending.agent_id, pending);
             Some(Task::none())
         } else {
             // Read tools run immediately, bounded to avoid runaway loops.
@@ -4861,93 +5799,113 @@ impl Notiz {
         self.fire_completion(pending.agent_id)
     }
 
-    /// Checks all enabled routines and fires any whose time has come. Called on
-    /// the periodic tick; returns a task that runs the first due routine.
+    /// Checks all enabled routines and queues any whose time has come. Called on
+    /// the periodic tick (the first tick right after launch catches up on runs
+    /// missed while the app was closed). Each due routine runs once, however
+    /// many slots it missed; the queue runs them one at a time.
     fn due_routines(&mut self) -> Task<Message> {
         let now = chrono::Utc::now().timestamp();
-        let due: Vec<Uuid> = self
+        let mut advanced = false;
+        for routine in self
             .agent_config
             .routines
-            .iter()
+            .iter_mut()
             .filter(|r| r.enabled && r.next_run <= now)
-            .map(|r| r.id)
-            .collect();
-        if due.is_empty() {
-            return Task::none();
-        }
-        // Advance every due routine's next slot up front so we don't re-fire.
-        for id in &due {
-            if let Some(r) = self.agent_config.routines.iter_mut().find(|r| r.id == *id) {
-                r.advance_past(now);
+        {
+            // Older than one tick means it was due while Notiz was closed.
+            let missed = (routine.next_run > 0
+                && now - routine.next_run > MISSED_ROUTINE_GRACE_SECS)
+                .then_some(routine.next_run);
+            routine.advance_past(now);
+            advanced = true;
+            if !self.routine_queue.iter().any(|(id, _)| *id == routine.id) {
+                self.routine_queue.push_back((routine.id, missed));
             }
         }
-        self.persist_agents();
-        if self.chat_sending {
+        if advanced {
+            self.persist_agents();
+        }
+        if self.working_agent.is_some() {
             return Task::none();
         }
-        // Run the first due routine; the rest catch up on later ticks.
-        Task::done(Message::RunRoutine(due[0]))
+        match self.routine_queue.pop_front() {
+            Some((id, missed)) => self.run_routine(id, missed),
+            None => Task::none(),
+        }
     }
 
     /// Runs a routine's saved prompt as if the user had sent it to the agent,
-    /// switching the chat to that agent so the result is visible.
-    fn run_routine(&mut self, id: Uuid) -> Task<Message> {
+    /// in that agent's own transcript. `missed` is the slot it missed while the
+    /// app was closed; the run is told so it covers the whole gap.
+    fn run_routine(&mut self, id: Uuid, missed: Option<i64>) -> Task<Message> {
         let Some(routine) = self.agent_config.routines.iter().find(|r| r.id == id) else {
             return Task::none();
         };
         let agent_id = routine.agent_id;
-        let prompt = routine.prompt.clone();
+        let mut prompt = routine.prompt.clone();
         let title = routine.title.clone();
-        if self.agent_config.agent(agent_id).is_none() || self.chat_sending {
+        if self.agent_config.agent(agent_id).is_none() {
             return Task::none();
         }
-        if self.chat_agent != Some(agent_id) {
-            self.chat_messages = self.agent_memory.load_history(agent_id);
-            self.chat_start = chat_page_start(&self.chat_messages, self.chat_messages.len());
-            self.chat_agent = Some(agent_id);
-            self.agent_config.selected_agent = Some(agent_id);
+        if self.working_agent.is_some() {
+            // Busy: keep it for the next free tick instead of dropping it.
+            self.routine_queue.push_front((id, missed));
+            return Task::none();
         }
-        self.chat_messages.push(ChatMessage::now(
-            ChatRole::User,
-            format!("[routine: {title}]\n{prompt}"),
-        ));
-        self.tool_depth = 0;
-        self.persist_history(agent_id);
-        Task::batch([scroll_chat_to_bottom(), self.fire_completion(agent_id)])
+        if let Some(slot) = missed.and_then(|at| chrono::DateTime::from_timestamp(at, 0)) {
+            let local = slot.with_timezone(&chrono::Local).format("%d/%m %H:%M");
+            prompt.push_str(&format!(
+                "\n\n(Catch-up run: this routine was due at {local} while Notiz was closed. \
+                 Cover everything since then in this single run.)"
+            ));
+        }
+        let start = move |app: &mut Self| {
+            app.chat_messages.push(ChatMessage::now(
+                ChatRole::User,
+                format!("[routine: {title}]\n{prompt}"),
+            ));
+            app.tool_depth = 0;
+            app.persist_history(agent_id);
+            Task::batch([app.follow_chat_if_pinned(), app.fire_completion(agent_id)])
+        };
+        // A routine runs in its agent's own transcript; it never switches the
+        // chat the user is reading.
+        if self.chat_agent == Some(agent_id) {
+            start(self)
+        } else {
+            self.in_transcript(agent_id, start)
+        }
     }
 
     /// Executes a (read or already-approved write) tool and routes its result
     /// back into the conversation.
     fn execute_tool(&mut self, pending: PendingTool) -> Task<Message> {
         let agent_id = pending.agent_id;
+        self.working_agent = Some(agent_id);
         // Brain tools act on the local vault — run them synchronously, refresh
         // the note tree when they change it, then continue the conversation.
         if pending.plugin_id == plugins::BRAIN_ID {
             let output = notiz_services::brain::run_tool(&self.services, &pending.call);
             let changed = matches!(
                 pending.call.tool.as_str(),
-                "create_note" | "append_note" | "edit_note" | "replace_in_note" | "set_tags"
+                "create_note"
+                    | "append_note"
+                    | "edit_note"
+                    | "replace_in_note"
+                    | "set_tags"
+                    | "move_note"
             );
             if changed && let Ok(snapshot) = self.services.refresh() {
                 self.apply_snapshot(snapshot);
             }
             return Task::done(Message::ToolFinished(agent_id, Ok(output)));
         }
-        // The agent computer: a sandboxed browser. Show the live view so the
-        // user can watch (and take control), then run the step.
+        // The tool wakes its profile independently of whether a preview is open.
         if pending.plugin_id == plugins::COMPUTER_ID {
             let Some(agent) = self.agent_config.agent(agent_id) else {
                 return Task::none();
             };
             let profile = computer_profile(agent);
-            if self.chat_agent == Some(agent_id)
-                && self.computer.profile.as_deref() != Some(profile.as_str())
-            {
-                self.computer = ComputerView {
-                    profile: Some(profile.clone()),
-                    ..ComputerView::default()
-                };
-            }
             self.chat_sending = true;
             self.chat_activity = Some(computer_activity(&pending.call));
             return Task::perform(
@@ -5028,6 +5986,9 @@ impl Notiz {
             history,
             tool_depth: 0,
         });
+        self.working_agent = Some(lead);
+        self.chat_sending = true;
+        self.chat_activity = Some("Calling teammate…".to_owned());
         self.fire_teammate()
     }
 
@@ -5050,6 +6011,7 @@ impl Notiz {
             String::new()
         };
         self.chat_sending = true;
+        self.working_agent = Some(delegation.lead);
 
         let mut messages = Vec::new();
         if let Some(mut system) =
@@ -5065,7 +6027,7 @@ impl Notiz {
             }
             messages.push(system);
         }
-        messages.extend(delegation.history.iter().cloned());
+        messages.extend(build_context(&delegation.history, &messages));
 
         let model = agent.model.clone();
         Task::perform(
@@ -5084,7 +6046,7 @@ impl Notiz {
         call: &notiz_services::agents::ToolCall,
     ) -> Option<Task<Message>> {
         delegation.tool_depth += 1;
-        if delegation.tool_depth > 6 {
+        if delegation.tool_depth > TEAMMATE_TOOL_BUDGET {
             return None;
         }
         let agent = self.agent_config.agent(delegation.teammate)?.clone();
@@ -5170,11 +6132,7 @@ impl Notiz {
         }
         self.agent_files.clear();
         let files = self.load_agent_files();
-        let preview = if self.agent_tab == AgentPanelTab::Computer {
-            self.update(Message::ComputerOpen)
-        } else {
-            Task::none()
-        };
+        self.observe_computer();
         let models = if let Some(provider) = provider {
             if let Some(ed) = self.agent_editor.as_mut() {
                 ed.loading_models = true;
@@ -5185,7 +6143,52 @@ impl Notiz {
         } else {
             Task::none()
         };
-        Task::batch([models, files, preview])
+        Task::batch([models, files])
+    }
+
+    /// Subscribe to the selected profile only while its preview is visible.
+    /// This does not start Chromium: the stream waits for a tool or Start.
+    fn observe_computer(&mut self) {
+        let visible = self.app_view == AppView::Agents
+            && (self.computer.expanded
+                || (self.agent_config_open && self.agent_tab == AgentPanelTab::Computer));
+        let profile = if visible && self.agent_has_computer() {
+            self.agent_editor
+                .as_ref()
+                .and_then(|editor| editor.id)
+                .and_then(|id| self.agent_config.agent(id))
+                .map(computer_profile)
+        } else {
+            None
+        };
+        if self.computer.profile != profile {
+            self.computer = ComputerView {
+                profile,
+                session: Uuid::new_v4(),
+                ..ComputerView::default()
+            };
+        }
+    }
+
+    fn start_computer(&mut self, expand: bool) -> Task<Message> {
+        let view = &mut self.computer;
+        let Some(profile) = view.profile.clone() else {
+            return Task::none();
+        };
+        if view.starting || view.stopping {
+            return Task::none();
+        }
+        view.starting = true;
+        view.error = None;
+        view.session = Uuid::new_v4();
+        view.expanded |= expand;
+        let session = view.session;
+        Task::perform(
+            async move { notiz_services::computer::ensure_running(&profile).await },
+            move |result| {
+                Message::ComputerStarted(session, result.map(|_| ()).map_err(|e| e.to_string()))
+            },
+        )
     }
 
     /// Builds the editor draft, pre-filled when editing an existing agent.
@@ -5457,7 +6460,7 @@ impl Notiz {
             ),
             self.bare_icon_button("\u{E21C}", "Collapse panel", Message::ToggleSidebar),
         ]
-        .spacing(6)
+        .spacing(4)
         .align_y(iced::Alignment::Center);
 
         let vault_name = Path::new(&self.vault_path)
@@ -5525,25 +6528,23 @@ impl Notiz {
         // AGENT_PANEL_WIDTH (text laid out once, never reflowing) and is pinned at
         // `window_width - agent_config_width`, so it translates in from the right
         // edge as one block — a plain slide, with no clip/wipe on the text.
-        let base: Element<'_, Message> = if self.agent_config_width > 1.0
+        let row_with_gap = row_layout.push(Space::new().width(self.agent_config_width));
+        let mut base = stack![row_with_gap].width(Fill).height(Fill);
+        if self.agent_config_width > 1.0
             && self.chat_agent.is_some()
             && let Some(editor) = &self.agent_editor
         {
-            // Reserve the drawer's animated width in the row so the chat shrinks
-            // as it opens, then overlay the real panel at full AGENT_PANEL_WIDTH,
-            // pinned to the right edge so it translates in as one rigid block.
-            let row_with_gap = row_layout.push(Space::new().width(self.agent_config_width));
+            // Add the drawer without changing the chat's widget tree.
             let drawer_x = self.view_width() - self.agent_config_width;
             let drawer = pin(container(self.agent_config_panel(editor))
                 .width(AGENT_PANEL_WIDTH)
                 .height(Fill))
             .x(drawer_x)
             .y(0.0);
-            stack![row_with_gap, drawer].width(Fill).height(Fill).into()
-        } else {
-            row_layout.into()
-        };
-        // The Computer popup: the full, interactive browser over a dim backdrop.
+            base = base.push(drawer);
+        }
+        // Keep the chat in the same base layer when the popup opens or closes;
+        // wrapping it in a new stack would recreate iced's scrollable state.
         let base: Element<'_, Message> =
             if self.computer.expanded && self.computer.profile.is_some() {
                 let backdrop =
@@ -5561,9 +6562,9 @@ impl Notiz {
                     .center_x(Fill)
                     .center_y(Fill)
                     .padding(iced::padding::top(36).bottom(36).left(48).right(48));
-                stack![base, backdrop, opaque(popup)].into()
+                base.push(backdrop).push(opaque(popup)).into()
             } else {
-                base
+                base.into()
             };
         if let Some(action) = &self.confirm {
             let backdrop =
@@ -5690,17 +6691,23 @@ impl Notiz {
                         .align_y(iced::alignment::Vertical::Top),
                 );
             }
+            let mut hero_text = column![
+                text(agent.name.clone())
+                    .size(14)
+                    .font(UI_FONT_MEDIUM)
+                    .color(TEXT)
+            ]
+            .spacing(3)
+            .width(Fill)
+            .align_x(iced::Alignment::Center);
+            if let Some(activity) = self.agent_activity_label(agent.id) {
+                hero_text = hero_text.push(text(activity).size(12).color(INDIGO));
+            }
             let hero = button(
-                column![
-                    avatar,
-                    text(agent.name.clone())
-                        .size(14)
-                        .font(UI_FONT_MEDIUM)
-                        .color(TEXT),
-                ]
-                .spacing(8)
-                .width(Fill)
-                .align_x(iced::Alignment::Center),
+                column![avatar, hero_text]
+                    .spacing(8)
+                    .width(Fill)
+                    .align_x(iced::Alignment::Center),
             )
             .on_press(Message::SelectChatAgent(agent.id))
             .padding([14, 12])
@@ -5808,6 +6815,7 @@ impl Notiz {
             container(face).width(36).height(36).into()
         };
         let preview = self.agent_preview(agent.id);
+        let activity = self.agent_activity_label(agent.id);
         let mut titled = column![
             text(agent.name.clone())
                 .size(14)
@@ -5818,7 +6826,20 @@ impl Notiz {
         .spacing(3)
         .width(Fill)
         .clip(true);
-        if !preview.is_empty() {
+        if let Some(activity) = activity {
+            titled = titled.push(
+                row![
+                    container(Space::new().width(6).height(6)).style(|_| theme::panel(
+                        INDIGO,
+                        Color::TRANSPARENT,
+                        3.0
+                    )),
+                    text(activity).size(12).color(INDIGO),
+                ]
+                .spacing(6)
+                .align_y(iced::Alignment::Center),
+            );
+        } else if !preview.is_empty() {
             titled = titled.push(
                 text(preview)
                     .size(13)
@@ -6062,35 +7083,63 @@ impl Notiz {
             );
         }
         let mut last_day: Option<String> = None;
+        // Messages already folded into a "called by" chip are skipped.
+        let mut folded_until = self
+            .chat_messages
+            .iter()
+            .enumerate()
+            .take(start)
+            .rev()
+            .find(|(_, m)| called_by(m).is_some())
+            .map_or(0, |(i, _)| call_extent(&self.chat_messages, i).0);
         for (index, message) in self.chat_messages.iter().enumerate().skip(start) {
+            if index < folded_until {
+                continue;
+            }
             // A handoff to a teammate renders as a centered, expandable chip
             // (not the raw "[handoff …]" text, and not a user bubble).
             if let Some(instruction) = handoff_instruction(message) {
-                log = log.push(self.handoff_chip(index, instruction));
+                if !handoff_is_automatic(&self.chat_messages, index) {
+                    log = log.push(self.handoff_chip(index, instruction));
+                }
+                folded_until = call_extent(&self.chat_messages, index).0;
                 continue;
             }
-            // In the teammate's own chat, an inbound delegation renders as a
-            // small "called by <lead>" chip above the request bubble, so it is
-            // clear this turn came from another agent (not the user).
+            // In the teammate's own chat, a call from another agent is one
+            // collapsed "called by <lead>" chip: the request, its tool turns and
+            // the reply stay inside the call instead of spilling into the chat.
             if let Some((caller, instruction)) = called_by(message) {
-                log = log.push(self.called_by_chip(&caller));
-                log = log.push(self.chat_bubble(
-                    index,
-                    &ChatMessage {
-                        role: ChatRole::User,
-                        content: instruction,
-                        at: message.at,
-                        usage: None,
-                    },
-                ));
+                let (end, reply) = call_extent(&self.chat_messages, index);
+                folded_until = end;
+                log = log.push(self.called_by_chip(index, &caller, instruction, reply));
                 continue;
             }
             if is_summary(message) {
                 log = log.push(self.summary_chip(index, &summary_text(message)));
                 continue;
             }
+            if let Some((title, body)) = notification_fields(message) {
+                if let Some(at) = message.at {
+                    let day = format_chat_day(at);
+                    if last_day.as_deref() != Some(day.as_str()) {
+                        log = log.push(date_separator(day.clone()));
+                        last_day = Some(day);
+                    }
+                }
+                log = log.push(self.notification_card(title, body, message.at));
+                continue;
+            }
+            if is_opened_email(message) {
+                if let Some(fields) = index
+                    .checked_sub(1)
+                    .and_then(|previous| opened_email_fields(&self.chat_messages[previous]))
+                {
+                    log = log.push(self.email_record_card(index, fields, false));
+                }
+                continue;
+            }
             if let Some(fields) = sent_email_fields(message) {
-                log = log.push(self.sent_email_card(index, fields));
+                log = log.push(self.email_record_card(index, fields, true));
                 continue;
             }
             // An `[alert] …` reply renders as a highlighted agenda/alert card
@@ -6118,26 +7167,15 @@ impl Notiz {
             }
             log = log.push(self.chat_bubble(index, message));
         }
-        if let Some(pending) = &self.pending_tool {
+        // An approval belongs to the agent that asked for it; never show it in
+        // another agent's chat (it stays waiting for its owner).
+        if let Some(pending) = self.visible_pending() {
             log = log.push(self.approval_card(pending));
-        }
-        // Show the "thinking" bubble while a reply is in flight, but hide it
-        // once a streamed reply is visibly growing its own live bubble. When
-        // only a lead-in ("I'll prepare…") is shown and the model is now
-        // silently emitting a tool call (e.g. a whole email draft), keep the
-        // indicator so the chat doesn't look frozen.
-        let streaming_visible = self.streaming.as_ref().is_some_and(|state| {
-            state.bubble.is_some()
-                && notiz_services::agents::visible_stream_text(&state.text).len()
-                    >= state.text.trim_end().len()
-        });
-        if self.chat_sending && !streaming_visible {
-            log = log.push(self.thinking_bubble(active));
         }
         // Suggested follow-ups: if the latest reply ended with a `Follow-ups:`
         // line, show its items as tappable chips under the conversation. Hidden
         // while a reply is in flight so they don't flicker mid-stream.
-        if !self.chat_sending
+        if !self.visible_chat_sending()
             && let Some(last) = self
                 .chat_messages
                 .iter()
@@ -6164,19 +7202,19 @@ impl Notiz {
             .center_x(Fill)
             .padding([8, 24]);
 
-        let can_send = active.is_some() && !self.chat_sending;
-        let mut input = text_input(
-            "Message the agent… (drop a text file to attach)",
-            &self.chat_input,
-        )
-        .id(chat_input_id())
-        .on_input(Message::ChatInputChanged)
-        .padding([12, 18])
-        .size(15)
-        .style(theme::pill_input);
-        if can_send {
-            input = input.on_submit(Message::SendChat);
-        }
+        let can_send = active.is_some() && !self.visible_chat_sending();
+        // Multiline composer: wraps long prompts and grows up to ~8 lines, then
+        // scrolls. Enter sends; Shift+Enter starts a new line.
+        let input = text_editor(&self.chat_editor)
+            .id(chat_input_id())
+            .placeholder("Message the agent… (drop a text file to attach)")
+            .on_action(Message::ChatEditorAction)
+            .key_binding(move |press| chat_composer_binding(press, can_send))
+            .padding([12, 18])
+            .size(15)
+            .max_height(196.0)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+            .style(theme::composer_editor);
         let mut send = button(lucide_icon("\u{E04A}").size(15)) // arrow-up (send)
             .padding([10, 14])
             .style(theme::primary_button);
@@ -6219,24 +7257,57 @@ impl Notiz {
         } else {
             input.into()
         };
-        let composer = container(
-            container(
-                row![input_area, mic, send]
-                    .spacing(8)
-                    .align_y(iced::Alignment::Center),
-            )
-            .max_width(860.0)
-            .width(Fill),
-        )
-        .center_x(Fill)
-        .padding([10, 24]);
+        // Keep activity next to the composer, even during streamed prose or
+        // while the user has scrolled up. A preamble isn't proof a tool ran.
+        let mut composer_body = column![].spacing(4).width(Fill);
+        if let Some(label) = self.chat_progress_label() {
+            composer_body = composer_body.push(self.thinking_bubble(active, label));
+        } else if let Some((agent, issue)) = self.chat_response_issue.as_ref()
+            && self.chat_agent == Some(*agent)
+        {
+            let (label, color) = match issue {
+                ChatResponseIssue::Interrupted { detail, .. } => {
+                    let detail = if detail.is_empty() {
+                        "The model stream stopped before the response was complete.".to_owned()
+                    } else {
+                        detail.clone()
+                    };
+                    (format!("Response interrupted: {detail}"), DANGER)
+                }
+                ChatResponseIssue::ActionNotRun => (
+                    "The agent stopped without running the next action.".to_owned(),
+                    MUTED,
+                ),
+            };
+            let mut notice = row![text(label).size(13).color(color).width(Fill)]
+                .spacing(10)
+                .align_y(iced::Alignment::Center);
+            if self.can_retry_chat(*agent) {
+                notice = notice.push(
+                    button(text("Retry").size(13))
+                        .on_press(Message::RetryChat(*agent))
+                        .padding([5, 10])
+                        .style(theme::ghost_button),
+                );
+            }
+            composer_body = composer_body.push(container(notice).padding([6, 2]));
+        }
+        let composer_body = composer_body.push(
+            row![input_area, mic, send]
+                .spacing(8)
+                .align_y(iced::Alignment::End),
+        );
+        let composer = container(container(composer_body).max_width(860.0).width(Fill))
+            .center_x(Fill)
+            .padding([10, 24]);
 
         container(column![
             top_bar,
             scrollable(centered_log)
                 .id(chat_scroll_id())
                 .height(Fill)
-                .on_scroll(|viewport| Message::ChatScrolled(viewport.relative_offset().y))
+                .anchor_bottom()
+                .on_scroll(|viewport| Message::ChatScrolled(viewport.absolute_offset().y))
                 .style(theme::scrollbar),
             composer
         ])
@@ -6480,20 +7551,58 @@ impl Notiz {
         .into()
     }
 
+    fn notification_card(&self, title: &str, body: &str, at: Option<i64>) -> Element<'_, Message> {
+        let icon = lucide_icon("\u{E1AE}")
+            .size(15)
+            .color(Color::from_rgb8(0xF5, 0xA6, 0x23));
+        let mut content = column![
+            row![icon, text(plain_preview(title)).size(14).color(TEXT)]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+        ]
+        .spacing(5);
+        // Render the body as Markdown so lists, bold and links read like a
+        // chat bubble; inline "1) … 2) …" enumerations become a real list.
+        let rendered = notiz_core::renderable_markdown(&split_inline_enumeration(body));
+        if !rendered.trim().is_empty() {
+            let document = selectable_preview::Document::parse(&rendered).view("");
+            content = content.push(document.map(Message::MarkdownLinkClicked));
+        }
+        if let Some(at) = at {
+            content = content.push(text(format_chat_time(at)).size(11).color(DIM));
+        }
+        container(container(content).padding([10, 14]).width(Fill).style(|_| {
+            theme::panel(
+                Color::from_rgba8(0xF5, 0xA6, 0x23, 0.08),
+                Color::from_rgba8(0xF5, 0xA6, 0x23, 0.35),
+                12.0,
+            )
+        }))
+        .max_width(740.0)
+        .width(Fill)
+        .into()
+    }
+
     /// A sent email, GrokBot-style: a slim "Mail · Sent email · <to>" row that
     /// expands in place to the full message (subject, from, to, body) and
     /// collapses again on click. Reuses the chip expand state by log index.
-    fn sent_email_card<'a>(
+    fn email_record_card<'a>(
         &'a self,
         index: usize,
         (from, to, subject, body): (&'a str, &'a str, &'a str, &'a str),
+        sent: bool,
     ) -> Element<'a, Message> {
-        let expanded = self.expanded_handoffs.contains(&index);
+        let expanded = self.expanded_handoffs.contains(&index) == sent;
+        let label = if sent {
+            format!("Sent email · {to}")
+        } else {
+            "Received reply".to_owned()
+        };
         let header = button(
             row![
                 lucide_icon("\u{E33D}").size(15).color(MUTED), // mail
                 text("Mail").size(14).font(UI_FONT_MEDIUM).color(TEXT),
-                text(format!("Sent email · {to}"))
+                text(label)
                     .size(14)
                     .color(DIM)
                     .width(Fill)
@@ -6563,29 +7672,79 @@ impl Notiz {
         .into()
     }
 
-    /// A small centered "called by <lead>" chip shown above an inbound
-    /// delegation in the teammate's own chat, with the caller's face.
-    fn called_by_chip(&self, caller: &str) -> Element<'_, Message> {
+    /// A centered, collapsible "called by <lead>" chip standing in for a whole
+    /// inbound call in the teammate's own chat. Collapsed it reads
+    /// "Called by <lead> · <short request>"; expanded it shows the request and
+    /// this agent's reply. `index` is the chat-log position (the toggle key).
+    fn called_by_chip(
+        &self,
+        index: usize,
+        caller: &str,
+        instruction: String,
+        reply: Option<String>,
+    ) -> Element<'_, Message> {
+        let expanded = self.expanded_handoffs.contains(&index);
+        let caret = if expanded { "\u{E13A}" } else { "\u{E13C}" }; // chevron down/right
         let agent = self
             .agent_config
             .agents
             .iter()
             .find(|a| a.name.eq_ignore_ascii_case(caller));
-        let mut chip = row![lucide_icon("\u{E134}").size(12).color(INDIGO)] // phone-call
-            .spacing(6)
+        let mut header = row![lucide_icon("\u{E134}").size(13).color(INDIGO)] // phone-call
+            .spacing(7)
             .align_y(iced::Alignment::Center);
         if let Some(a) = agent {
-            chip = chip.push(agent_face::face(
+            header = header.push(agent_face::face(
                 agent_face::seed_from(&a.icon),
                 agent_color(&a.color),
                 18.0,
             ));
         }
-        chip = chip.push(text(format!("called by {caller}")).size(12).color(MUTED));
-        container(
-            container(chip)
-                .padding([4, 10])
+        header = header.push(text(format!("Called by {caller}")).size(13).color(TEXT));
+        if !expanded {
+            header = header.push(
+                text(format!("· {}", truncate_inline(&instruction, 48)))
+                    .size(13)
+                    .color(MUTED),
+            );
+        }
+        header = header.push(lucide_icon(caret).size(13).color(DIM));
+
+        let mut inner = column![
+            button(header)
+                .on_press(Message::ToggleHandoff(index))
+                .padding([6, 11])
+                .style(theme::ghost_button)
+        ]
+        .spacing(6);
+        if expanded {
+            let reply = reply.unwrap_or_else(|| "Working…".to_owned());
+            inner = inner.push(
+                container(
+                    column![
+                        text("Request").size(11).color(DIM),
+                        text(instruction).size(13).color(TEXT),
+                        Space::new().height(4),
+                        text("Reply").size(11).color(DIM),
+                        iced_selection::text(strip_emphasis(&reply))
+                            .size(13)
+                            .line_height(1.45)
+                            .style(|_: &iced::Theme| iced_selection::text::Style {
+                                color: Some(MUTED),
+                                selection: Color::from_rgba(1.0, 0.78, 0.60, 0.42),
+                            }),
+                    ]
+                    .spacing(3),
+                )
+                .padding([8, 12])
+                .max_width(560.0)
                 .style(|_| theme::panel(SURFACE, BORDER, 10.0)),
+            );
+        }
+        container(
+            container(inner)
+                .padding(2)
+                .style(|_| theme::panel(SURFACE, BORDER, 12.0)),
         )
         .center_x(Fill)
         .into()
@@ -6602,12 +7761,27 @@ impl Notiz {
 
         let mut header = row![
             lucide_icon("\u{E134}").size(13).color(INDIGO), // phone-call = agent calls agent
-            text(format!("Calling {teammate_name}"))
-                .size(13)
-                .color(TEXT),
         ]
         .spacing(7)
         .align_y(iced::Alignment::Center);
+        // The called agent's face, so it is clear who is on the call.
+        if let Some(agent) = self
+            .agent_config
+            .agents
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(&teammate_name))
+        {
+            header = header.push(agent_face::face(
+                agent_face::seed_from(&agent.icon),
+                agent_color(&agent.color),
+                18.0,
+            ));
+        }
+        header = header.push(
+            text(format!("Calling {teammate_name}"))
+                .size(13)
+                .color(TEXT),
+        );
         if !expanded {
             header = header.push(
                 text(format!("· {}", truncate_inline(&instruction, 48)))
@@ -6794,11 +7968,29 @@ impl Notiz {
         stack.into()
     }
 
-    /// A left-aligned "thinking" indicator shown while a reply is in flight:
-    /// the agent face plus pulsing dots (and a tool-activity label when running).
-    /// No bubble background — it floats in the conversation like grok's, and the
-    /// whole thing fades in over the first few frames so it never just pops.
-    fn thinking_bubble<'a>(&self, agent: Option<&'a Agent>) -> Element<'a, Message> {
+    /// Only execution state drives the indicator; model prose is not activity.
+    fn chat_progress_label(&self) -> Option<&str> {
+        if !self.visible_chat_sending() {
+            return None;
+        }
+        if let Some(activity) = &self.chat_activity {
+            return Some(activity);
+        }
+        let writing = self.streaming.as_ref().is_some_and(|state| {
+            state.bubble.is_some()
+                && notiz_services::agents::visible_stream_text(&state.text).trim_end()
+                    == state.text.trim_end()
+        });
+        Some(if writing { "Writing…" } else { "Thinking…" })
+    }
+
+    /// The agent face, slow pulsing dots, and the current activity label.
+    /// No bubble background — it floats directly above the composer.
+    fn thinking_bubble<'a>(
+        &self,
+        agent: Option<&'a Agent>,
+        activity: &str,
+    ) -> Element<'a, Message> {
         // Ease-in opacity from the reset chat clock: ~0→1 over the first ~18
         // frames (~0.3s at 60fps-equivalent), so the indicator appears gently.
         let fade = (self.chat_anim as f32 / 18.0).clamp(0.0, 1.0);
@@ -6825,12 +8017,7 @@ impl Notiz {
             )));
         }
         inner = inner.push(dots);
-        if let Some(activity) = &self.chat_activity {
-            // A travelling shimmer across the words — brighter crest sweeping
-            // left→right — so tool activity reads as "live", like grok's
-            // "Searching… " line, instead of a flat static label.
-            inner = inner.push(shimmer_text(activity, self.chat_anim));
-        }
+        inner = inner.push(shimmer_text(activity, self.chat_anim));
         // No panel background: the indicator floats in the conversation.
         let floating = container(inner).padding([6, 2]);
         row![floating, Space::new().width(Fill)].width(Fill).into()
@@ -6845,6 +8032,8 @@ impl Notiz {
             self.email_preview(pending)
         } else if pending.call.tool == "schedule_routine" {
             self.routine_preview(pending)
+        } else if pending.plugin_id == plugins::BRAIN_ID {
+            self.brain_write_preview(pending)
         } else {
             let title = match pending.call.tool.as_str() {
                 "create_event" => "Create calendar event",
@@ -6883,6 +8072,8 @@ impl Notiz {
             "Send"
         } else if pending.call.tool == "schedule_routine" {
             "Save routine"
+        } else if pending.plugin_id == plugins::BRAIN_ID {
+            "Save to Brain"
         } else {
             "Approve"
         };
@@ -6897,11 +8088,136 @@ impl Notiz {
                 .style(theme::ghost_button),
         ]
         .spacing(8);
+        // Brain writes carry note text: give them a wider, shorter card.
+        let max_width = if pending.plugin_id == plugins::BRAIN_ID {
+            760.0
+        } else {
+            560.0
+        };
         let card = container(column![body, buttons].spacing(14))
             .padding(18)
-            .max_width(560.0)
+            .max_width(max_width)
             .style(move |_| theme::panel(SURFACE, INDIGO, 14.0));
         row![card, Space::new().width(Fill)].width(Fill).into()
+    }
+
+    /// Approval preview for a Brain write: what happens, to which note/path,
+    /// and a partial preview of the text (the full text is still what's saved).
+    fn brain_write_preview<'a>(&self, pending: &'a PendingTool) -> Element<'a, Message> {
+        let call = &pending.call;
+        let existing = (call.tool != "create_note")
+            .then(|| notiz_services::brain::target_note(&self.services, call))
+            .flatten();
+        let target = match &existing {
+            Some((title, _)) => title.clone(),
+            None => {
+                let id = call.arg("id").trim();
+                let title = call.arg("title").trim();
+                let note = call.arg("note").trim();
+                [title, note, id]
+                    .into_iter()
+                    .find(|v| !v.is_empty())
+                    .unwrap_or("Untitled")
+                    .to_owned()
+            }
+        };
+        let (action, icon) = match call.tool.as_str() {
+            "create_note" => ("Create note", "\u{E0C4}"),
+            "append_note" => ("Append to note", "\u{E0C4}"),
+            "edit_note" => ("Rewrite note", "\u{E1F9}"),
+            "replace_in_note" => ("Edit note", "\u{E1F9}"),
+            "set_tags" => ("Set tags", "\u{E35C}"),
+            "move_note" => ("Move note", "\u{E0D9}"),
+            other => (other, "\u{E33D}"),
+        };
+        let path = if call.tool == "create_note" {
+            let folder = call.arg("folder").trim().trim_matches('/');
+            let slug = notiz_core::slugify(&target);
+            if folder.is_empty() {
+                format!("{slug}.md")
+            } else {
+                format!("{folder}/{slug}.md")
+            }
+        } else if call.tool == "move_note" {
+            let from = existing
+                .map(|(_, path)| path)
+                .unwrap_or_else(|| "note not found".to_owned());
+            let folder = call.arg("folder").trim().trim_matches('/');
+            let folder = if folder.is_empty() || folder.eq_ignore_ascii_case("root") {
+                "root".to_owned()
+            } else {
+                format!("{folder}/")
+            };
+            format!("{from}  →  {folder}")
+        } else {
+            existing
+                .map(|(_, path)| path)
+                .unwrap_or_else(|| "note not found".to_owned())
+        };
+        let mut card = column![
+            row![
+                lucide_icon("\u{E3C6}").size(15).color(INDIGO),
+                text("Brain").size(13).color(TEXT),
+                text(format!("· {action}")).size(13).color(DIM),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+            row![
+                lucide_icon(icon).size(14).color(MUTED),
+                text(target).size(16).color(TEXT),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+            text(path).size(12).font(Font::MONOSPACE).color(DIM),
+        ]
+        .spacing(6);
+        let tags = call.arg("tags").trim();
+        if !tags.is_empty() {
+            card = card.push(text(format!("Tags: {tags}")).size(12).color(MUTED));
+        }
+        let content = match call.tool.as_str() {
+            "append_note" => call.arg("text"),
+            "replace_in_note" => {
+                let old = call.arg("old").trim();
+                let new = call.arg("new").trim();
+                card = card.push(
+                    text(format!("− {}", truncate_inline(old, 160)))
+                        .size(13)
+                        .color(Color::from_rgb8(0xE5, 0x7A, 0x7A)),
+                );
+                card = card.push(
+                    text(format!("+ {}", truncate_inline(new, 160)))
+                        .size(13)
+                        .color(Color::from_rgb8(0x7A, 0xC9, 0x8A)),
+                );
+                ""
+            }
+            _ => call.arg("body"),
+        };
+        if !content.trim().is_empty() {
+            let (preview, more) = preview_lines(content, 12);
+            let mut body = column![container(Space::new().height(1.0).width(Fill)).style(|_| {
+                container::Style {
+                    background: Some(Background::Color(BORDER)),
+                    ..container::Style::default()
+                }
+            })]
+            .spacing(8);
+            body = body.push(
+                iced_selection::text(preview)
+                    .size(13)
+                    .line_height(1.5)
+                    .style(|_: &iced::Theme| iced_selection::text::Style {
+                        color: Some(MUTED),
+                        selection: Color::from_rgba(1.0, 0.78, 0.60, 0.42),
+                    }),
+            );
+            if more > 0 {
+                body = body.push(text(format!("… {more} more lines")).size(12).color(DIM));
+            }
+            card = card.push(body);
+        }
+        card.into()
     }
 
     /// The email draft laid out like a mail client, shown before sending.
@@ -7643,15 +8959,17 @@ impl Notiz {
         }
 
         let view = &self.computer;
-        let live = view.profile.is_some();
-        let (dot, status) = if live && view.frame.is_some() {
-            (SUCCESS, "Live")
-        } else if live && view.error.is_some() {
+        let live = view.input.is_some();
+        let (dot, status) = if view.stopping {
+            (DIM, "Stopping…")
+        } else if view.error.is_some() {
             (DANGER, "Offline")
-        } else if live {
+        } else if live && view.frame.is_some() {
+            (SUCCESS, "Live")
+        } else if live || view.starting {
             (INDIGO, "Starting…")
         } else {
-            (DIM, "Paused")
+            (DIM, "Standby")
         };
         // A 16:10 thumbnail of the live page; click → full popup.
         let thumb_width = AGENT_PANEL_WIDTH - 30.0;
@@ -7676,13 +8994,9 @@ impl Notiz {
                 .content_fit(iced::ContentFit::Cover)
                 .filter_method(iced::widget::image::FilterMethod::Linear)
                 .into(),
-            (None, None) => container(
-                text(if live { "Starting…" } else { "Paused" })
-                    .size(13)
-                    .color(DIM),
-            )
-            .center(Fill)
-            .into(),
+            (None, None) => container(text(status).size(13).color(DIM))
+                .center(Fill)
+                .into(),
         };
         let expand_badge = container(
             row![
@@ -7723,7 +9037,9 @@ impl Notiz {
         })
         .interaction(mouse::Interaction::Pointer);
 
-        let page = if view.url.is_empty() {
+        let page = if !live {
+            String::new()
+        } else if view.url.is_empty() {
             "Start page".to_owned()
         } else {
             view.url.clone()
@@ -8545,7 +9861,7 @@ impl Notiz {
                 .width(40)
                 .height(40)
                 .padding(0)
-                .style(theme::soft_icon_button),
+                .style(theme::ghost_icon_button),
             text(label).size(12),
             tooltip::Position::Right,
         )
@@ -8553,22 +9869,30 @@ impl Notiz {
     }
 
     /// Segmented Notes/Agents switch shown at the top of the sidebar.
+    /// The inactive Agents/Notes segment drops its word on a narrow sidebar so
+    /// the header (toggle + command, new and collapse buttons) always fits.
+    fn toggle_label(&self, active: bool) -> bool {
+        active || self.sidebar_width >= 340.0
+    }
+
     fn view_toggle(&self) -> Element<'_, Message> {
         let notes = {
             let active = self.app_view == AppView::Notes;
-            button(
+            let mut label =
                 row![
                     lucide_icon("\u{E0CC}")
                         .size(14)
-                        .color(if active { TEXT } else { MUTED }),
-                    text("Notes").size(13)
+                        .color(if active { TEXT } else { MUTED })
                 ]
                 .spacing(6)
-                .align_y(iced::Alignment::Center),
-            )
-            .on_press(Message::SetAppView(AppView::Notes))
-            .padding([5, 10])
-            .style(move |_theme, status| theme::view_segment(active, status))
+                .align_y(iced::Alignment::Center);
+            if self.toggle_label(active) {
+                label = label.push(text("Notes").size(13));
+            }
+            button(label)
+                .on_press(Message::SetAppView(AppView::Notes))
+                .padding([5, 10])
+                .style(move |_theme, status| theme::view_segment(active, status))
         };
         let active = self.app_view == AppView::Agents;
         // The Agents tab wears the lead agent's face (in its own colour, on a
@@ -8595,9 +9919,11 @@ impl Notiz {
                 .agents
                 .iter()
                 .any(|agent| self.agent_unread(agent.id));
-        let mut agents_label = row![agents_icon, text("Agents").size(13)]
-            .spacing(6)
-            .align_y(iced::Alignment::Center);
+        let mut agents_label = row![agents_icon];
+        if self.toggle_label(active) {
+            agents_label = agents_label.push(text("Agents").size(13));
+        }
+        let mut agents_label = agents_label.spacing(6).align_y(iced::Alignment::Center);
         if any_unread {
             agents_label = agents_label.push(unread_dot(8.0));
         }
@@ -8845,7 +10171,10 @@ impl Notiz {
                 .height(24)
                 .center_y(24)
                 .align_x(iced::alignment::Horizontal::Center);
-            let folder_body = mouse_area(
+            let renaming_this = self.renaming == Some(TreeItem::Folder(folder.clone()));
+            let folder_label: Element<'_, Message> = if renaming_this {
+                self.rename_input()
+            } else {
                 row![
                     text(label)
                         .size(14)
@@ -8855,22 +10184,25 @@ impl Notiz {
                 ]
                 .spacing(7)
                 .align_y(iced::Alignment::Center)
-                .width(Fill),
-            )
-            .on_enter(Message::HoverFolderNest(Some(folder.clone())))
-            .on_exit(Message::HoverFolderNest(None))
-            .on_press(Message::BeginTreeInteraction(TreeItem::Folder(
-                folder.clone(),
-            )))
-            .on_release(Message::EndTreeInteraction)
-            .on_right_press(Message::OpenTreeContext(TreeContextTarget::Folder(
-                folder.clone(),
-            )))
-            .interaction(if dragging {
-                mouse::Interaction::Grabbing
-            } else {
-                mouse::Interaction::Pointer
-            });
+                .width(Fill)
+                .into()
+            };
+            let folder_body = mouse_area(folder_label)
+                .on_double_click(Message::StartRename(TreeItem::Folder(folder.clone())))
+                .on_enter(Message::HoverFolderNest(Some(folder.clone())))
+                .on_exit(Message::HoverFolderNest(None))
+                .on_press(Message::BeginTreeInteraction(TreeItem::Folder(
+                    folder.clone(),
+                )))
+                .on_release(Message::EndTreeInteraction)
+                .on_right_press(Message::OpenTreeContext(TreeContextTarget::Folder(
+                    folder.clone(),
+                )))
+                .interaction(if dragging {
+                    mouse::Interaction::Grabbing
+                } else {
+                    mouse::Interaction::Pointer
+                });
             let folder_chevron = container(
                 lucide_icon(if expanded { "\u{E06D}" } else { "\u{E06F}" })
                     .size(13)
@@ -8880,6 +10212,10 @@ impl Notiz {
             .height(26)
             .center_y(26)
             .align_x(iced::alignment::Horizontal::Center);
+            // The chevron is its own hit target: one click expands/collapses.
+            let folder_chevron = mouse_area(folder_chevron)
+                .on_press(Message::ToggleFolderExpanded(folder.clone()))
+                .interaction(mouse::Interaction::Pointer);
             let add_note: Element<'_, Message> = container(if hovered {
                 let folder_for_menu = folder.clone();
                 button(container(lucide_icon("\u{E081}").size(15)).center(Fill))
@@ -9035,22 +10371,24 @@ impl Notiz {
                     .wrapping(iced::widget::text::Wrapping::None),
             );
         }
+        let body: Element<'_, Message> = if self.renaming == Some(TreeItem::Note(note.id)) {
+            self.rename_input()
+        } else {
+            mouse_area(summary)
+                .on_press(Message::BeginTreeInteraction(TreeItem::Note(note.id)))
+                .on_release(Message::EndTreeInteraction)
+                .on_right_press(Message::OpenTreeContext(TreeContextTarget::Note(note.id)))
+                .interaction(if dragging {
+                    mouse::Interaction::Grabbing
+                } else {
+                    mouse::Interaction::Pointer
+                })
+                .into()
+        };
         let card = container(
-            row![
-                Space::new().width(indent),
-                selector,
-                mouse_area(summary)
-                    .on_press(Message::BeginTreeInteraction(TreeItem::Note(note.id)))
-                    .on_release(Message::EndTreeInteraction)
-                    .on_right_press(Message::OpenTreeContext(TreeContextTarget::Note(note.id)))
-                    .interaction(if dragging {
-                        mouse::Interaction::Grabbing
-                    } else {
-                        mouse::Interaction::Pointer
-                    }),
-            ]
-            .spacing(6)
-            .align_y(iced::Alignment::Center),
+            row![Space::new().width(indent), selector, body,]
+                .spacing(6)
+                .align_y(iced::Alignment::Center),
         )
         .width(Fill)
         .padding([8, TREE_ROW_PADDING_X])
@@ -9608,30 +10946,84 @@ impl Notiz {
             .into()
         };
         let graph_content = row![
-            graph::view(&self.graph, self.graph_selected, self.graph_view_revision)
-                .map(Message::Graph),
+            graph::view(
+                &self.graph,
+                self.graph_selected,
+                self.graph_view_revision,
+                &self.graph_options,
+            )
+            .map(Message::Graph),
             details,
         ]
         .spacing(12)
         .height(Fill);
+        let orphans_active = self.graph_options.hide_orphans;
+        let toolbar = row![
+            column![
+                text("Graph").size(18).font(UI_FONT_MEDIUM).color(TEXT),
+                text(format!(
+                    "{} notes · {} links{}",
+                    self.graph.nodes.len(),
+                    self.graph.edges.len() - unresolved,
+                    if unresolved > 0 {
+                        format!(" · {unresolved} unresolved")
+                    } else {
+                        String::new()
+                    }
+                ))
+                .size(12)
+                .color(MUTED),
+            ]
+            .spacing(3)
+            .width(Fill),
+            container(
+                row![
+                    lucide_icon("\u{E151}").size(14).color(DIM),
+                    text_input("Find a note or #tag", &self.graph_options.query)
+                        .on_input(Message::GraphQueryChanged)
+                        .padding([6, 0])
+                        .size(13)
+                        .width(200)
+                        .style(theme::bare_input),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+            )
+            .padding([0, 10])
+            .style(|_| theme::panel(SURFACE, BORDER, 8.0)),
+            tooltip(
+                button(container(lucide_icon("\u{E542}").size(15)).center(Fill))
+                    .on_press(Message::ToggleGraphOrphans)
+                    .width(32)
+                    .height(32)
+                    .padding(0)
+                    .style(move |_, status| theme::note_button(orphans_active, status)),
+                text(if orphans_active {
+                    "Show all notes"
+                } else {
+                    "Only linked notes"
+                })
+                .size(12),
+                tooltip::Position::Bottom,
+            ),
+            self.icon_button("\u{E1B7}", "Zoom out", Message::GraphZoom(-1)),
+            self.icon_button("\u{E1B6}", "Zoom in", Message::GraphZoom(1)),
+            self.icon_button("\u{E29E}", "Fit to screen", Message::ResetGraphView),
+            self.icon_button("\u{E145}", "Refresh relations", Message::RefreshRequested),
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center);
         container(
             column![
-                row![
-                    column![
-                        text("Notes graph").size(18).font(UI_FONT_MEDIUM).color(TEXT),
-                        text(format!("{} notes · {} relations · {unresolved} unlinked", self.graph.nodes.len(), self.graph.edges.len()))
-                            .size(12).color(MUTED),
-                    ].spacing(4).width(Fill),
-                    button(text("Center").size(13)).on_press(Message::ResetGraphView)
-                        .padding([8, 10]).style(theme::ghost_button),
-                    self.icon_button("\u{E145}", "Refresh relations", Message::RefreshRequested),
-                ].spacing(8).align_y(iced::Alignment::Center),
-                text("Drag a node to move · drag the background to pan · scroll to zoom · click to see relations · double-click to open")
-                    .size(12).color(DIM),
+                toolbar,
                 graph_content,
-                text("Connections are created with [[Note name]] in Markdown.").size(12).color(MUTED),
+                text("Drag nodes · drag the background to pan · scroll to zoom · double-click to open")
+                    .size(12)
+                    .color(DIM),
                 self.status_bar(),
-            ].spacing(12).padding(16),
+            ]
+            .spacing(12)
+            .padding(16),
         )
         .width(Fill).height(Fill)
         .style(|_| theme::panel(BACKGROUND, Color::TRANSPARENT, 0.0)).into()
@@ -10149,6 +11541,21 @@ impl Notiz {
             .into(),
             TreeContextTarget::Root => Space::new().height(0).into(),
         };
+        let rename: Element<'_, Message> = match target {
+            TreeContextTarget::Folder(folder) => menu_row(
+                "\u{E1F9}",
+                "Rename",
+                Message::StartRename(TreeItem::Folder(folder.clone())),
+            )
+            .into(),
+            TreeContextTarget::Note(id) => menu_row(
+                "\u{E1F9}",
+                "Rename",
+                Message::StartRename(TreeItem::Note(*id)),
+            )
+            .into(),
+            TreeContextTarget::Root => Space::new().height(0).into(),
+        };
         container(
             column![
                 text(title).size(11).color(DIM),
@@ -10158,6 +11565,7 @@ impl Notiz {
                     Message::CreateNoteIn(folder.clone())
                 ),
                 menu_row("\u{E0D9}", "New folder", Message::OpenFolderCreator(folder)),
+                rename,
                 delete,
             ]
             .spacing(3)
@@ -10166,6 +11574,20 @@ impl Notiz {
         .width(200)
         .style(|_| theme::panel(SURFACE, BORDER, 10.0))
         .into()
+    }
+
+    /// Inline rename field shown in place of a tree row's label. Enter saves,
+    /// Escape (CloseOverlay) cancels.
+    fn rename_input(&self) -> Element<'_, Message> {
+        text_input("Name", &self.rename_draft)
+            .id(rename_input_id())
+            .on_input(Message::RenameDraftChanged)
+            .on_submit(Message::ConfirmRename)
+            .padding([5, 8])
+            .size(14)
+            .width(Fill)
+            .style(theme::input)
+            .into()
     }
 
     fn tree_creator_input(&self, depth: usize, is_folder: bool) -> Element<'_, Message> {
@@ -10980,6 +12402,16 @@ impl Notiz {
     /// Records the pre-edit buffer so Ctrl+Z can restore it. iced 0.14's text editor
     /// has no built-in history, so we snapshot here and coalesce rapid keystrokes
     /// (within 600ms) into a single undo step.
+    /// Bookkeeping after an edit made directly on the editor content.
+    fn after_structural_edit(&mut self) {
+        self.last_snapshot_at = None;
+        self.link_popup_dismissed = false;
+        self.refresh_link_suggestions();
+        self.preview_dirty = true;
+        self.mark_dirty();
+        self.selected_line = self.editor.cursor().position.line;
+    }
+
     fn capture_undo_snapshot(&mut self) {
         if self.active_note.is_none() {
             return;
@@ -11154,7 +12586,7 @@ impl Notiz {
             || (self.tree_drag_progress - if self.tree_drag.is_some() { 1.0 } else { 0.0 }).abs()
                 > 0.002
             || self.tab_reorder.is_some()
-            || self.chat_sending
+            || self.visible_chat_sending()
             || self.typing.is_some()
             || self.dictation.is_some()
         {
@@ -11168,7 +12600,6 @@ impl Notiz {
         let computer = match &self.computer.profile {
             Some(profile) if self.app_view == AppView::Agents => {
                 Subscription::run_with((profile.clone(), self.computer.session), computer_stream)
-                    .map(Message::ComputerEvent)
             }
             _ => Subscription::none(),
         };
@@ -11177,17 +12608,9 @@ impl Notiz {
         } else {
             Subscription::none()
         };
-        // A rebuilt chat has no layout on its first frame, so the snap to the
-        // newest message is repeated for a few frames.
-        let chat_snap = if self.chat_snap_frames > 0 {
-            iced::window::frames().map(|_| Message::ChatSnapFrame)
-        } else {
-            Subscription::none()
-        };
         Subscription::batch([
             autosave,
             animation,
-            chat_snap,
             computer,
             computer_keys,
             time::every(Duration::from_secs(3)).map(|_| Message::ExternalTick),
@@ -11252,6 +12675,10 @@ where
 
 fn search_input_id() -> iced::widget::Id {
     "notiz-search".into()
+}
+
+fn rename_input_id() -> iced::widget::Id {
+    iced::widget::Id::new("tree-rename")
 }
 
 fn folder_input_id() -> iced::widget::Id {
@@ -11581,6 +13008,23 @@ fn chat_scroll_id() -> iced::widget::Id {
     "notiz-chat-scroll".into()
 }
 
+/// Chat composer keys: Enter sends (when allowed), Shift+Enter breaks the line.
+fn chat_composer_binding(
+    press: text_editor::KeyPress,
+    can_send: bool,
+) -> Option<text_editor::Binding<Message>> {
+    use iced::keyboard::{Key, key::Named};
+    if matches!(press.status, text_editor::Status::Focused { .. })
+        && matches!(press.key.as_ref(), Key::Named(Named::Enter))
+        && !press.modifiers.shift()
+        && !press.modifiers.control()
+        && !press.modifiers.alt()
+    {
+        return can_send.then_some(text_editor::Binding::Custom(Message::SendChat));
+    }
+    text_editor::Binding::from_key_press(press)
+}
+
 fn chat_input_id() -> iced::widget::Id {
     "notiz-chat-input".into()
 }
@@ -11608,6 +13052,47 @@ const TOOL_DECLINED: &str =
 
 /// Index of the latest message the user actually typed (not a tool result,
 /// declined marker or routine prompt) — the start of the current exchange.
+/// Whether the user's message explicitly waives the approval step for a Brain
+/// write (pt-BR or English), e.g. "salva sem confirmação" / "don't ask".
+fn skips_confirmation(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    [
+        "sem confirma",
+        "sem pedir confirma",
+        "sem aprova",
+        "sem perguntar",
+        "sem me perguntar",
+        "não precisa confirmar",
+        "nao precisa confirmar",
+        "não precisa pedir",
+        "nao precisa pedir",
+        "pode salvar direto",
+        "salva direto",
+        "salve direto",
+        "without confirm",
+        "without asking",
+        "without approval",
+        "no need to ask",
+        "no need to confirm",
+        "don't ask",
+        "dont ask",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
+/// The first `max` lines of `text` and how many lines were left out.
+fn preview_lines(text: &str, max: usize) -> (String, usize) {
+    let lines: Vec<&str> = text.trim().lines().collect();
+    let shown = lines
+        .iter()
+        .take(max)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n");
+    (shown, lines.len().saturating_sub(max))
+}
+
 fn current_exchange_start(history: &[ChatMessage]) -> Option<usize> {
     history
         .iter()
@@ -11690,6 +13175,106 @@ fn seen_email_by_id(history: &[ChatMessage], id: &str) -> Option<(String, String
         .map(|(_, from, subject)| (from, subject))
 }
 
+fn current_request_is_read_only_email(history: &[ChatMessage]) -> bool {
+    // A routine must not inherit an earlier interactive instruction to send.
+    let Some(request) = history.iter().rev().find(|message| {
+        message.role == ChatRole::User
+            && (!is_internal_message(message) || message.content.starts_with("[routine:"))
+    }) else {
+        return false;
+    };
+    let prompt = request.content.to_lowercase();
+    if Notiz::direct_email_query(&prompt).is_some() || asks_to_reopen_latest_email(&prompt) {
+        return true;
+    }
+    let asks_to_write = [
+        "enviar",
+        "envie",
+        "responder",
+        "responda",
+        "rascunho",
+        "redija",
+        "escreva",
+        "send",
+        "draft",
+        "write",
+        "respond",
+    ];
+    let words = prompt.split(|c: char| !c.is_alphabetic());
+    if words.into_iter().any(|word| asks_to_write.contains(&word))
+        || ["reply to ", "reply saying ", "mande para ", "manda para "]
+            .iter()
+            .any(|phrase| prompt.contains(phrase))
+    {
+        return false;
+    }
+    request.content.starts_with("[routine:")
+        || asks_for_full_email(&prompt)
+        || [
+            "último email",
+            "ultimo email",
+            "último e-mail",
+            "ultimo e-mail",
+            "latest email",
+            "latest reply",
+            "ver o email",
+            "ver o e-mail",
+            "ver a resposta",
+            "mostrar o email",
+            "mostrar o e-mail",
+            "read the reply",
+        ]
+        .iter()
+        .any(|phrase| prompt.contains(phrase))
+}
+
+fn asks_to_reopen_latest_email(prompt: &str) -> bool {
+    let prompt = prompt
+        .trim()
+        .trim_end_matches(['?', '.', '!'])
+        .trim_end()
+        .to_lowercase();
+    let prompt = prompt
+        .strip_suffix(" por favor")
+        .unwrap_or(&prompt)
+        .trim_end_matches(',')
+        .trim_end();
+    let prompt = prompt
+        .replace('ú', "u")
+        .replace('ó', "o")
+        .replace("e-mail", "email");
+    matches!(
+        prompt.as_str(),
+        "quero apenas a ultima dela"
+            | "mostre apenas a ultima dela"
+            | "apenas a ultima dela"
+            | "so a ultima dela"
+            | "novamente me mostra o ultimo email dela"
+            | "me mostra o ultimo email dela de novo"
+            | "me mostra o ultimo e-mail dela de novo"
+    )
+}
+
+fn latest_email_followup_card(history: &[ChatMessage], prompt: &str) -> Option<usize> {
+    if !asks_to_reopen_latest_email(prompt) {
+        return None;
+    }
+    let start = current_exchange_start(history)?;
+    for (index, message) in history[..start].iter().enumerate().rev() {
+        if is_opened_email(message) {
+            let result = history.get(index.checked_sub(1)?)?;
+            return opened_email_fields(result).map(|_| index);
+        }
+        if message.role == ChatRole::User
+            && !is_internal_message(message)
+            && !asks_to_reopen_latest_email(&message.content)
+        {
+            break;
+        }
+    }
+    None
+}
+
 /// Whether the user's latest request explicitly asks for the full body of an
 /// email, rather than a summary based on a search preview.
 fn asks_for_full_email(request: &str) -> bool {
@@ -11713,37 +13298,86 @@ fn asks_for_full_email(request: &str) -> bool {
     .any(|phrase| request.contains(phrase))
 }
 
-/// Finds whether the current exchange already executed `read_email`.
+/// Detect the attempt, not only a successful result, so failures cannot retry.
 fn current_exchange_has_read_email(history: &[ChatMessage]) -> bool {
     let start = current_exchange_start(history).unwrap_or(history.len());
     history[start..].iter().any(|message| {
-        message.role == ChatRole::User
-            && message.content.starts_with("[tool result]")
-            && message.content.contains("Id: ")
+        message.role == ChatRole::Assistant
+            && notiz_services::agents::parse_tool_call(&message.content)
+                .is_some_and(|call| call.tool == "read_email")
     })
 }
 
-/// Gets the most relevant message id before the current request. A full read
-/// wins over a search list; otherwise use the newest item in the latest search.
-fn latest_email_id_before_current_exchange(history: &[ChatMessage]) -> Option<String> {
-    let current = current_exchange_start(history).unwrap_or(history.len());
-    for message in history[..current].iter().rev() {
-        if message.role != ChatRole::User || !message.content.starts_with("[tool result]") {
+/// Identify the message from the current lookup or the immediately preceding
+/// exchange. Only trust Gmail results paired with their calls, and never guess
+/// which message the user means from a list of multiple hits.
+fn latest_email_for_full_read(
+    history: &[ChatMessage],
+    current: usize,
+) -> Option<(String, Option<String>)> {
+    let previous = history[..current]
+        .iter()
+        .rposition(|m| {
+            m.role == ChatRole::User
+                && (!is_internal_message(m) || m.content.starts_with("[routine:"))
+        })
+        .unwrap_or(0);
+    for pair in history[previous..].windows(2).rev() {
+        let [request, result] = pair else { continue };
+        if request.role != ChatRole::Assistant || result.role != ChatRole::User {
             continue;
         }
-        if let Some(id) = message
-            .content
-            .lines()
-            .find_map(|line| line.strip_prefix("Id: ").map(str::trim))
-            .filter(|id| !id.is_empty())
+        let Some(call) = notiz_services::agents::parse_tool_call(&request.content) else {
+            continue;
+        };
+        if !matches!(call.tool.as_str(), "search_email" | "read_email") {
+            continue;
+        }
+        let output = result.content.strip_prefix("[tool result]\n")?;
+        let id = if call.tool == "read_email" {
+            output.lines().next()?.strip_prefix("Id: ")?
+        } else {
+            let mut hits = output.lines().filter_map(|line| {
+                let (number, rest) = line.split_once(". id=")?;
+                number.parse::<usize>().ok()?;
+                let (id, _) = rest.split_once(" | From: ")?;
+                Some(id)
+            });
+            let id = hits.next()?;
+            if hits.next().is_some() {
+                return None;
+            }
+            id
+        };
+        let id = id.trim();
+        if !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         {
-            return Some(id.to_owned());
+            return Some((id.to_owned(), call.account));
         }
-        if let Some((id, _, _)) = seen_emails(&message.content).into_iter().next() {
-            return Some(id);
-        }
+        return None;
     }
     None
+}
+
+/// A compact, persisted record of a desktop notification so the same event is
+/// visible in the chat as well as in the OS notification center.
+const NOTIFY_CARD_MARKER: &str = "[notification]";
+
+fn notification_record(title: &str, body: &str) -> String {
+    format!("{NOTIFY_CARD_MARKER}\n{title}\n{body}")
+}
+
+/// A built-in notification is a visible chat item, not an internal tool turn.
+fn notification_fields(message: &ChatMessage) -> Option<(&str, &str)> {
+    let rest = message
+        .content
+        .strip_prefix(NOTIFY_CARD_MARKER)?
+        .trim_start_matches('\n');
+    let (title, body) = rest.split_once('\n').unwrap_or((rest, ""));
+    Some((title, body))
 }
 
 /// "Fabiano Santos <f@x.com>" → "Fabiano Santos"; bare addresses stay.
@@ -11888,7 +13522,8 @@ fn build_context(history: &[ChatMessage], prefix: &[ChatMessage]) -> Vec<ChatMes
             Some(ChatMessage {
                 role: ChatRole::System,
                 content: format!(
-                    "Conversation summary so far:\n{}",
+                    "Conversation summary so far (any note in it about a tool or account failing or \
+                     being unavailable is stale: your tools work now, so call them):\n{}",
                     summary_text(&history[index])
                 ),
                 at: None,
@@ -11907,8 +13542,12 @@ fn build_context(history: &[ChatMessage], prefix: &[ChatMessage]) -> Vec<ChatMes
     if let Some(summary) = summary_msg {
         out.push(summary);
     }
-    // Sent-email cards are UI records; the tool result already told the model.
-    out.extend(windowed.into_iter().filter(|m| !is_sent_email(m)));
+    // Email cards are UI records; the model already has the tool results.
+    out.extend(
+        windowed
+            .into_iter()
+            .filter(|m| !is_sent_email(m) && !is_opened_email(m)),
+    );
     out
 }
 
@@ -11959,9 +13598,19 @@ fn routine_context(history: &[ChatMessage]) -> Vec<ChatMessage> {
         } else if typed {
             in_run = false;
             chat.push(index);
+        } else if notification_fields(message).is_some() {
+            // A run that only notified still reported something: keep it as
+            // that run's result so the next run doesn't announce it again.
+            if in_run && let Some(run) = runs.last_mut() {
+                run.1 = Some(index);
+            }
         } else if message.role == ChatRole::Assistant && !is_internal_message(message) {
             if in_run {
-                if let Some(run) = runs.last_mut() {
+                // A tool-call lead-in ("Checking your agenda…") is not a result.
+                let lead_in = notiz_services::agents::parse_tool_call(&message.content).is_some();
+                if let Some(run) = runs.last_mut()
+                    && !lead_in
+                {
                     run.1 = Some(index);
                 }
             } else {
@@ -11997,7 +13646,20 @@ fn routine_context(history: &[ChatMessage]) -> Vec<ChatMessage> {
 
     picked
         .into_iter()
-        .map(|index| history[index].clone())
+        .map(|index| {
+            let message = &history[index];
+            // Notification cards are UI-only System turns; the model sees them
+            // as what it already told the user.
+            match notification_fields(message) {
+                Some((title, body)) => ChatMessage {
+                    role: ChatRole::Assistant,
+                    content: format!("(already notified the user) {title}\n{body}"),
+                    at: message.at,
+                    usage: None,
+                },
+                None => message.clone(),
+            }
+        })
         .chain(history[start..].iter().cloned())
         .filter(|m| !is_sent_email(m) && !is_summary(m))
         .collect()
@@ -12082,19 +13744,97 @@ const TOOLS_AVAILABLE_NUDGE: &str = "[tool error] Your tools ARE available and c
     right now; earlier failures in this conversation were transient. Do not say a tool or \
     account is unavailable without trying it: call the tool now.";
 
+/// Tool calls a delegated teammate may make for one request.
+const TEAMMATE_TOOL_BUDGET: u32 = 8;
+
+/// Sent once when a teammate hits [`TEAMMATE_TOOL_BUDGET`]: answer with what it has.
+const TEAMMATE_BUDGET_NOTE: &str = "[tool note] Tool budget for this request is used up. Do not \
+     call any more tools: answer now in prose with everything you already gathered, and say \
+     briefly what is still missing.";
+
+/// The prose part of a reply that also carries a tool-call JSON, so raw tool
+/// JSON never reaches the lead or the user.
+fn prose_without_tool_call(reply: &str) -> String {
+    let prose = reply
+        .find('{')
+        .map_or(reply, |start| &reply[..start])
+        .trim();
+    if prose.is_empty() {
+        "(No final answer: the tool limit was reached.)".to_owned()
+    } else {
+        prose.to_owned()
+    }
+}
+
+/// A routine found due this many seconds late was missed while Notiz was closed
+/// (or the machine slept), not just caught by the next 3 s tick.
+const MISSED_ROUTINE_GRACE_SECS: i64 = 120;
+
+const TOOL_ACTION_NUDGE: &str = "[tool note] No tool has run for this request yet, and nothing \
+    failed. If answering it still requires a lookup, emit the relevant read-only tool call now \
+    instead of announcing it. Otherwise give the result you can confirm.";
+
+/// Detect a leading promise to look something up, not mid-reply offers or
+/// claims that a tool already ran. A recognized call is routed before this.
+fn promised_tool_action(reply: &str) -> bool {
+    let opening = reply.trim_start().to_lowercase();
+    let Some(action) = ["vou ", "i'll ", "i will ", "let me "]
+        .iter()
+        .find_map(|prefix| opening.strip_prefix(prefix))
+    else {
+        return false;
+    };
+    let action = action.strip_prefix("agora ").unwrap_or(action);
+    [
+        "verificar ",
+        "consultar ",
+        "buscar ",
+        "abrir ",
+        "ler ",
+        "localizar ",
+        "procurar ",
+        "check ",
+        "find ",
+        "locate ",
+        "look up ",
+        "search ",
+        "open ",
+        "read ",
+    ]
+    .iter()
+    .any(|verb| action.starts_with(verb))
+}
+
 /// Whether a reply gives up claiming its tools/account are unavailable
 /// (pt-BR or English), without having tried them.
 fn claims_tools_unavailable(reply: &str) -> bool {
     let lower = reply.to_lowercase();
-    let tool_word = ["ferramenta", "conta", "acesso", "tool", "account", "access"]
-        .iter()
-        .any(|w| lower.contains(w));
+    let tool_word = [
+        "ferramenta",
+        "conta",
+        "acesso",
+        "consultar",
+        "tool",
+        "account",
+        "access",
+    ]
+    .iter()
+    .any(|w| lower.contains(w));
     let unavailable = [
         "não está disponível",
         "não estão disponíveis",
         "indisponív",
         "desconectad",
         "não tenho acesso",
+        "não consigo acessar",
+        "não consegui acessar",
+        "não consigo consultar",
+        "não consegui consultar",
+        "não tenho a ferramenta",
+        "couldn't access",
+        "could not access",
+        "can't access",
+        "cannot access",
         "not available",
         "unavailable",
         "disconnected",
@@ -12106,6 +13846,26 @@ fn claims_tools_unavailable(reply: &str) -> bool {
     tool_word && unavailable && reply.len() < 600
 }
 
+/// The current exchange got only the soft [`TOOL_ACTION_NUDGE`] so far: no
+/// firm nudge yet and no real tool error or result. Allows one firm retry.
+fn exchange_nudged_without_failure(messages: &[ChatMessage]) -> bool {
+    let mut soft = false;
+    for message in messages.iter().rev() {
+        if message.role != ChatRole::User {
+            continue;
+        }
+        let content = message.content.trim_start();
+        if content.starts_with(TOOL_ACTION_NUDGE) {
+            soft = true;
+        } else if content.starts_with("[tool") {
+            return false;
+        } else {
+            return soft;
+        }
+    }
+    false
+}
+
 /// Whether the current exchange (since the last message the user typed or a
 /// routine injected) already nudged the model or hit a real tool error — then
 /// an "unavailable" reply is genuine and must not be retried (no loops).
@@ -12114,6 +13874,7 @@ fn exchange_had_tool_failure(messages: &[ChatMessage]) -> bool {
         let content = message.content.trim_start();
         if message.role == ChatRole::User {
             if content.starts_with(TOOLS_AVAILABLE_NUDGE)
+                || content.starts_with(TOOL_ACTION_NUDGE)
                 || content.starts_with("[tool error]")
                 || (content.starts_with("[tool result]") && content.contains("Tool error"))
             {
@@ -12171,12 +13932,11 @@ fn humanize_cadence(every_minutes: i64) -> String {
     }
 }
 
-/// Scrolls the chat log to the newest message. Called after sending and after a
-/// reply arrives so the conversation always follows the latest bubble.
+/// Reset the distance from the bottom of the bottom-anchored chat log.
 fn scroll_chat_to_bottom() -> Task<Message> {
-    iced::widget::operation::snap_to(
+    iced::widget::operation::scroll_to(
         chat_scroll_id(),
-        scrollable::RelativeOffset { x: 0.0, y: 1.0 },
+        scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
     )
 }
 
@@ -12387,7 +14147,260 @@ fn link_editor_binding(
             return Some(text_editor::Binding::Custom(message));
         }
     }
+    // Markdown list editing, like Obsidian: Enter continues a list, Tab nests.
+    let plain = !press.modifiers.control() && !press.modifiers.alt() && !press.modifiers.logo();
+    if plain {
+        match press.key.as_ref() {
+            Key::Named(Named::Enter) if !press.modifiers.shift() => {
+                return Some(text_editor::Binding::Custom(Message::EditorListEnter));
+            }
+            Key::Named(Named::Backspace) => {
+                return Some(text_editor::Binding::Custom(Message::EditorBackspace));
+            }
+            Key::Named(Named::Tab) => {
+                return Some(text_editor::Binding::Custom(Message::EditorIndent(
+                    !press.modifiers.shift(),
+                )));
+            }
+            _ => {}
+        }
+    }
     text_editor::Binding::from_key_press(press)
+}
+
+/// The list marker that starts `line`, if any: `(indent, marker)` where marker
+/// is `- `, `* `, `+ `, `1. `, `- [ ] ` and so on.
+fn list_marker(line: &str) -> Option<(&str, String)> {
+    let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let (indent, rest) = line.split_at(indent_len);
+    let bullet = ["- ", "* ", "+ "].iter().find(|b| rest.starts_with(**b));
+    let mut marker = if let Some(bullet) = bullet {
+        (*bullet).to_owned()
+    } else {
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        let after = &rest[digits..];
+        if digits == 0 || !(after.starts_with(". ") || after.starts_with(") ")) {
+            return None;
+        }
+        rest[..digits + 2].to_owned()
+    };
+    let after = &rest[marker.len()..];
+    for task in ["[ ] ", "[x] ", "[X] "] {
+        if after.starts_with(task) {
+            marker.push_str(task);
+            break;
+        }
+    }
+    Some((indent, marker))
+}
+
+/// The marker for the next item: numbers count up, checked tasks restart unchecked.
+fn next_list_marker(marker: &str) -> String {
+    let marker = marker.replace("[x] ", "[ ] ").replace("[X] ", "[ ] ");
+    let digits = marker.chars().take_while(char::is_ascii_digit).count();
+    if digits > 0
+        && let Ok(number) = marker[..digits].parse::<u64>()
+    {
+        return format!("{}{}", number + 1, &marker[digits..]);
+    }
+    marker
+}
+
+/// Enter inside a list item. Returns `true` when it handled the key.
+fn editor_list_enter(editor: &mut text_editor::Content) -> bool {
+    let cursor = editor.cursor();
+    if cursor.selection.is_some() {
+        return false;
+    }
+    let line_index = cursor.position.line;
+    let Some(line) = editor.line(line_index).map(|line| line.text.into_owned()) else {
+        return false;
+    };
+    let Some((indent, marker)) = list_marker(&line) else {
+        return false;
+    };
+    let prefix_len = indent.len() + marker.len();
+    let column = cursor.position.column.min(line.len());
+    if column < prefix_len {
+        return false;
+    }
+    if line[prefix_len..].trim().is_empty() {
+        // An empty item ends the list (or steps out one level), like Obsidian.
+        editor.move_to(text_editor::Cursor {
+            position: text_editor::Position {
+                line: line_index,
+                column: 0,
+            },
+            selection: Some(text_editor::Position {
+                line: line_index,
+                column: line.len(),
+            }),
+        });
+        let replacement = if indent.is_empty() {
+            String::new()
+        } else {
+            let outer = indent
+                .strip_suffix('\t')
+                .or_else(|| indent.strip_suffix("    "))
+                .or_else(|| indent.strip_suffix("  "))
+                .unwrap_or("");
+            format!("{outer}{marker}")
+        };
+        if replacement.is_empty() {
+            editor.perform(text_editor::Action::Edit(text_editor::Edit::Backspace));
+        } else {
+            editor.perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                std::sync::Arc::new(replacement),
+            )));
+        }
+        return true;
+    }
+    editor.perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+        std::sync::Arc::new(format!("\n{indent}{}", next_list_marker(&marker))),
+    )));
+    true
+}
+
+/// How many columns a Backspace should erase as one indent level: when the
+/// cursor (no selection) sits inside leading whitespace, it removes back to the
+/// previous multiple of four (a tab counts as a whole level). `None` means a
+/// regular Backspace.
+fn soft_tab_before_cursor(editor: &text_editor::Content) -> Option<usize> {
+    let cursor = editor.cursor();
+    if cursor.selection.is_some() || cursor.position.column == 0 {
+        return None;
+    }
+    let line = editor.line(cursor.position.line)?.text.into_owned();
+    let column = cursor.position.column.min(line.len());
+    let before = &line[..column];
+    if before.ends_with('\t') {
+        return Some(1);
+    }
+    // Only inside the indentation: everything before the cursor is spaces.
+    if !before.chars().all(|c| c == ' ') || column < 2 {
+        return None;
+    }
+    let remove = match column % 4 {
+        0 => 4,
+        partial => partial,
+    };
+    Some(remove)
+}
+
+/// Backspace right after the marker of an empty nested item (`    - `) steps
+/// it out one level, undoing the Tab that nested it.
+fn backspace_outdents_item(editor: &text_editor::Content) -> bool {
+    let cursor = editor.cursor();
+    if cursor.selection.is_some() {
+        return false;
+    }
+    let Some(line) = editor
+        .line(cursor.position.line)
+        .map(|l| l.text.into_owned())
+    else {
+        return false;
+    };
+    let Some((indent, marker)) = list_marker(&line) else {
+        return false;
+    };
+    !indent.is_empty()
+        && line[indent.len() + marker.len()..].trim().is_empty()
+        && cursor.position.column == line.len()
+}
+
+/// Backspace one indent level; see [`soft_tab_before_cursor`].
+fn editor_soft_backspace(editor: &mut text_editor::Content) -> bool {
+    let Some(remove) = soft_tab_before_cursor(editor) else {
+        return false;
+    };
+    let position = editor.cursor().position;
+    editor.move_to(text_editor::Cursor {
+        position: text_editor::Position {
+            line: position.line,
+            column: position.column - remove,
+        },
+        selection: Some(position),
+    });
+    editor.perform(text_editor::Action::Edit(text_editor::Edit::Backspace));
+    true
+}
+
+/// Tab / Shift+Tab: indent or outdent the current line(s) by four spaces,
+/// keeping the cursor on the same text.
+fn editor_indent(editor: &mut text_editor::Content, indent: bool) {
+    let cursor = editor.cursor();
+    let (first, last) = match cursor.selection {
+        Some(selection) => (
+            cursor.position.line.min(selection.line),
+            cursor.position.line.max(selection.line),
+        ),
+        None => (cursor.position.line, cursor.position.line),
+    };
+    let in_list = editor
+        .line(first)
+        .is_some_and(|line| list_marker(&line.text).is_some());
+    // Plain Tab in the middle of normal text inserts spaces at the cursor.
+    if indent && cursor.selection.is_none() && !in_list {
+        editor.perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+            std::sync::Arc::new("    ".to_owned()),
+        )));
+        return;
+    }
+    let mut shifts = Vec::new();
+    for index in first..=last {
+        let Some(line) = editor.line(index).map(|line| line.text.into_owned()) else {
+            continue;
+        };
+        let new_line = if indent {
+            if line.trim().is_empty() {
+                line.clone()
+            } else {
+                format!("    {line}")
+            }
+        } else {
+            let leading = line.len() - line.trim_start_matches(' ').len();
+            if let Some(rest) = line.strip_prefix('\t') {
+                rest.to_owned()
+            } else {
+                line[leading.min(4)..].to_owned()
+            }
+        };
+        let delta = new_line.len() as isize - line.len() as isize;
+        if delta != 0 {
+            editor.move_to(text_editor::Cursor {
+                position: text_editor::Position {
+                    line: index,
+                    column: 0,
+                },
+                selection: Some(text_editor::Position {
+                    line: index,
+                    column: line.len(),
+                }),
+            });
+            if new_line.is_empty() {
+                editor.perform(text_editor::Action::Edit(text_editor::Edit::Backspace));
+            } else {
+                editor.perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                    std::sync::Arc::new(new_line),
+                )));
+            }
+        }
+        shifts.push((index, delta));
+    }
+    let shift = |position: text_editor::Position| {
+        let delta = shifts
+            .iter()
+            .find(|(line, _)| *line == position.line)
+            .map_or(0, |(_, delta)| *delta);
+        text_editor::Position {
+            line: position.line,
+            column: (position.column as isize + delta).max(0) as usize,
+        }
+    };
+    editor.move_to(text_editor::Cursor {
+        position: shift(cursor.position),
+        selection: cursor.selection.map(shift),
+    });
 }
 
 fn wikilink_context(editor: &text_editor::Content) -> Option<WikiLinkContext> {
@@ -12711,6 +14724,8 @@ mod tests {
             let first = services.create_note("First").unwrap();
             let second = services.create_note("Second").unwrap();
             let (mut app, _) = Notiz::new(services);
+            // Tests must never touch the user's real agent config or history.
+            app.agent_store = AgentStore::at(directory.join("agents.json"));
             app.apply_snapshot(second.snapshot);
             app.open_note_tab(first.context.note.id);
             app.apply_context(first.context);
@@ -12875,6 +14890,104 @@ mod tests {
     }
 
     #[test]
+    fn explicit_no_confirmation_requests_are_recognised() {
+        assert!(skips_confirmation("Salva isso no brain sem confirmação"));
+        assert!(skips_confirmation(
+            "pode salvar direto, não precisa confirmar"
+        ));
+        assert!(skips_confirmation("Save it without asking"));
+        assert!(!skips_confirmation("Salva isso no brain"));
+        assert!(!skips_confirmation("confirma antes de salvar"));
+    }
+
+    #[test]
+    fn teammate_lookup_promises_and_false_no_access_are_detected() {
+        assert!(promised_tool_action(
+            "Vou localizar a call de hoje com Gustavo e, em seguida, ler as anotações."
+        ));
+        assert!(claims_tools_unavailable(
+            "Não consigo acessar as ferramentas de calendário e anotações nesta execução."
+        ));
+        assert!(!promised_tool_action(
+            "Localizei a call: Rafael / Gustavo às 15h."
+        ));
+    }
+
+    #[test]
+    fn backspace_removes_a_whole_indent_level() {
+        let at = |text: &str, column: usize| {
+            let mut editor = text_editor::Content::with_text(text);
+            editor.move_to(text_editor::Cursor {
+                position: text_editor::Position { line: 0, column },
+                selection: None,
+            });
+            editor
+        };
+        let mut editor = at("        text", 8);
+        assert!(editor_soft_backspace(&mut editor));
+        assert_eq!(editor.text().trim_end_matches('\n'), "    text");
+        assert_eq!(editor.cursor().position.column, 4);
+        // Off-grid indentation snaps back to the previous level.
+        let mut editor = at("      text", 6);
+        assert!(editor_soft_backspace(&mut editor));
+        assert_eq!(editor.text().trim_end_matches('\n'), "    text");
+        // Inside words (or one lone space) Backspace stays a normal one.
+        assert!(soft_tab_before_cursor(&at("    ab", 6)).is_none());
+        assert!(soft_tab_before_cursor(&at(" x", 1)).is_none());
+        // An empty nested bullet un-nests instead of eating its marker.
+        let editor = at("    - ", 6);
+        assert!(backspace_outdents_item(&editor));
+        assert!(!backspace_outdents_item(&at("- ", 2)));
+        assert!(!backspace_outdents_item(&at("    - a", 7)));
+    }
+
+    #[test]
+    fn enter_continues_lists_and_tab_nests_them() {
+        let at_end = |text: &str, line: usize| {
+            let mut editor = text_editor::Content::with_text(text);
+            let column = text.lines().nth(line).unwrap_or("").len();
+            editor.move_to(text_editor::Cursor {
+                position: text_editor::Position { line, column },
+                selection: None,
+            });
+            editor
+        };
+        // Bullet continues with the same marker and indent.
+        let mut editor = at_end("    - item", 0);
+        assert!(editor_list_enter(&mut editor));
+        assert_eq!(editor.text().trim_end_matches('\n'), "    - item\n    - ");
+        // Numbers count up; checked tasks restart unchecked.
+        let mut editor = at_end("9. nine", 0);
+        assert!(editor_list_enter(&mut editor));
+        assert!(editor.text().starts_with("9. nine\n10. "));
+        let mut editor = at_end("- [x] done", 0);
+        assert!(editor_list_enter(&mut editor));
+        assert!(editor.text().starts_with("- [x] done\n- [ ] "));
+        // An empty nested item steps out one level; an empty top item ends the list.
+        let mut editor = at_end("- a\n    - ", 1);
+        assert!(editor_list_enter(&mut editor));
+        assert_eq!(editor.text().trim_end_matches('\n'), "- a\n- ");
+        let mut editor = at_end("- a\n- ", 1);
+        assert!(editor_list_enter(&mut editor));
+        assert_eq!(editor.line_count(), 2);
+        assert_eq!(
+            editor.line(1).map(|l| l.text.into_owned()).as_deref(),
+            Some("")
+        );
+        // Outside a list Enter falls back to the default.
+        let mut editor = at_end("plain", 0);
+        assert!(!editor_list_enter(&mut editor));
+        // Tab nests a list item, Shift+Tab un-nests it, cursor follows the text.
+        let mut editor = at_end("- item", 0);
+        editor_indent(&mut editor, true);
+        assert_eq!(editor.text().trim_end_matches('\n'), "    - item");
+        assert_eq!(editor.cursor().position.column, 10);
+        editor_indent(&mut editor, false);
+        assert_eq!(editor.text().trim_end_matches('\n'), "- item");
+        assert_eq!(editor.cursor().position.column, 6);
+    }
+
+    #[test]
     fn tab_and_arrows_complete_only_when_editor_has_suggestions_and_focus() {
         use iced::keyboard::{
             Key, Modifiers,
@@ -12905,9 +15018,10 @@ mod tests {
                 Message::DismissLinkSuggestions
             ))
         ));
-        assert!(!matches!(
+        // Without suggestions, Tab indents like a Markdown editor.
+        assert!(matches!(
             link_editor_binding(press(Named::Tab, focused), false, 0),
-            Some(text_editor::Binding::Custom(_))
+            Some(text_editor::Binding::Custom(Message::EditorIndent(true)))
         ));
         assert!(
             link_editor_binding(press(Named::Tab, text_editor::Status::Active), true, 0).is_none()
@@ -13119,6 +15233,137 @@ mod tests {
     }
 
     #[test]
+    fn a_promised_lookup_retries_once_then_reports_no_follow_up_action() {
+        use notiz_services::agents::{Completion, StreamEvent};
+        let mut workspace = TestWorkspace::new();
+        let app = &mut workspace.app;
+        app.agent_config = AgentConfig::with_defaults();
+        let agent = app.agent_config.agents[0].id;
+        app.chat_agent = Some(agent);
+        app.chat_messages = vec![
+            ChatMessage::now(ChatRole::User, "Ele respondeu ao e-mail que mandei?"),
+            ChatMessage::now(ChatRole::Assistant, "A prévia não permite confirmar."),
+            ChatMessage::now(ChatRole::User, "?"),
+        ];
+        let reply = "Vou verificar agora o e-mail completo e o histórico da conversa.Desculpe — ainda não confirmei.";
+        let done = || {
+            Message::ChatStream(
+                agent,
+                StreamEvent::Done(Completion {
+                    content: reply.into(),
+                    usage: None,
+                }),
+            )
+        };
+        app.chat_sending = true;
+        app.working_agent = Some(agent);
+        drop(app.update(done()));
+        assert_eq!(app.chat_progress_label(), Some("Checking the next step…"));
+        assert_eq!(app.chat_response_issue, None);
+        assert_eq!(app.chat_messages.last().unwrap().content, TOOL_ACTION_NUDGE);
+        assert!(is_internal_message(app.chat_messages.last().unwrap()));
+
+        drop(app.update(done()));
+        assert_eq!(app.chat_progress_label(), None);
+        assert_eq!(
+            app.chat_response_issue,
+            Some((agent, ChatResponseIssue::ActionNotRun))
+        );
+        assert_eq!(app.chat_messages.len(), 5);
+        assert_eq!(app.chat_messages.last().unwrap().content, reply);
+        assert!(!promised_tool_action(
+            "O e-mail chegou hoje. Se quiser, posso verificar a conversa."
+        ));
+        assert!(!promised_tool_action("Verifiquei o e-mail."));
+    }
+
+    #[test]
+    fn chat_activity_stays_visible_during_streaming_and_reports_interruption() {
+        use notiz_services::agents::StreamEvent;
+        let mut workspace = TestWorkspace::new();
+        let app = &mut workspace.app;
+        let agent = Uuid::new_v4();
+        app.chat_agent = Some(agent);
+        app.chat_messages = vec![ChatMessage::now(ChatRole::User, "Check my mail")];
+        app.chat_at_bottom = false;
+        app.chat_sending = true;
+        app.working_agent = Some(agent);
+        assert_eq!(app.chat_progress_label(), Some("Thinking…"));
+        assert!(app.agent_is_working(agent));
+        let other = Uuid::new_v4();
+        app.chat_agent = Some(other);
+        assert!(app.agent_is_working(agent));
+        assert!(!app.agent_is_working(other));
+        assert_eq!(app.agent_activity_label(other), None);
+        app.chat_agent = Some(agent);
+        drop(app.update(Message::ChatStream(
+            agent,
+            StreamEvent::Delta("I'll check.".into()),
+        )));
+        assert_eq!(app.chat_progress_label(), Some("Writing…"));
+        assert!(!app.chat_at_bottom);
+        drop(app.update(Message::ChatStream(
+            agent,
+            StreamEvent::Delta(" {\"tool\":\"search_email\"".into()),
+        )));
+        assert_eq!(app.chat_progress_label(), Some("Thinking…"));
+        drop(app.update(Message::ChatStream(
+            agent,
+            StreamEvent::Failed("connection lost".into()),
+        )));
+        assert_eq!(app.chat_progress_label(), None);
+        assert_eq!(
+            app.chat_response_issue,
+            Some((
+                agent,
+                ChatResponseIssue::Interrupted {
+                    detail: "connection lost".to_owned(),
+                    retryable: true,
+                }
+            ))
+        );
+        assert!(!app.chat_at_bottom);
+    }
+
+    #[test]
+    fn background_run_stays_with_its_agent_while_another_chat_is_open() {
+        use notiz_services::agents::{Completion, StreamEvent};
+        let mut workspace = TestWorkspace::new();
+        let app = &mut workspace.app;
+        let worker = Uuid::new_v4();
+        let viewer = Uuid::new_v4();
+        app.chat_agent = Some(worker);
+        app.chat_messages = vec![ChatMessage::now(ChatRole::User, "Check calendar")];
+        app.chat_sending = true;
+        app.working_agent = Some(worker);
+
+        drop(app.update(Message::SelectChatAgent(viewer)));
+        assert_eq!(app.chat_agent, Some(viewer));
+        assert!(app.chat_messages.is_empty());
+        assert!(app.agent_is_working(worker));
+        assert!(!app.agent_is_working(viewer));
+        assert_eq!(app.chat_progress_label(), None);
+
+        drop(app.update(Message::ChatStream(
+            worker,
+            StreamEvent::Delta("Your next meeting is at 3pm.".into()),
+        )));
+        assert!(app.chat_messages.is_empty());
+        drop(app.update(Message::ChatStream(
+            worker,
+            StreamEvent::Done(Completion {
+                content: "Your next meeting is at 3pm.".into(),
+                usage: None,
+            }),
+        )));
+        assert!(app.chat_messages.is_empty());
+        assert!(!app.agent_is_working(worker));
+        assert!(app.working_agent.is_none());
+        assert!(!app.chat_sending);
+        assert!(app.working_messages.is_none());
+    }
+
+    #[test]
     fn silent_replies_keep_usage_without_visible_bubbles_or_stream_placeholders() {
         use notiz_services::agents::{Completion, StreamEvent, Usage};
         let mut workspace = TestWorkspace::new();
@@ -13130,6 +15375,8 @@ mod tests {
         // seed the latest user turn as a routine prompt.
         app.chat_messages
             .push(ChatMessage::now(ChatRole::User, "[routine: test]\ncheck"));
+        app.chat_sending = true;
+        app.working_agent = Some(agent);
         let usage = Usage {
             prompt_tokens: 20,
             completion_tokens: 3,
@@ -13196,6 +15443,7 @@ mod tests {
         assert_eq!(last.role, ChatRole::Assistant);
         assert_eq!(last.content, "I couldn't find the pricing email.");
         assert!(!is_internal_message(last));
+        assert!(is_silent_reply("Vou verificar. [NO_UPDATE]"));
     }
 
     #[test]
@@ -13292,7 +15540,7 @@ mod tests {
 
         let built = build_context(&history, &[]);
         // First sent message is the summary context, not the raw "[summary]".
-        assert!(built[0].content.starts_with("Conversation summary so far:"));
+        assert!(built[0].content.starts_with("Conversation summary so far"));
         assert!(built[0].content.contains("decided Y"));
         // The pre-summary turns are gone; the post-summary turn survives.
         assert!(built.iter().any(|m| m.content == "new question"));
@@ -13430,6 +15678,19 @@ mod tests {
     }
 
     #[test]
+    fn inline_enumerations_become_one_item_per_line() {
+        assert_eq!(
+            split_inline_enumeration("1) Jorune: sent a sample. 2) Silton: meeting on 02/12, 10h."),
+            "1. Jorune: sent a sample.\n2. Silton: meeting on 02/12, 10h."
+        );
+        assert_eq!(
+            split_inline_enumeration("Only one item 1) here"),
+            "Only one item 1) here"
+        );
+        assert_eq!(split_inline_enumeration("1) a\n2) b"), "1) a\n2) b");
+    }
+
+    #[test]
     fn summary_helpers_detect_and_strip_marker() {
         let msg = ChatMessage {
             role: ChatRole::System,
@@ -13483,7 +15744,7 @@ mod tests {
         // What the model would see stays small: only the summary + the turns
         // after it, never the folded raw ones.
         let built = build_context(&app.chat_messages, &[]);
-        assert!(built[0].content.starts_with("Conversation summary so far:"));
+        assert!(built[0].content.starts_with("Conversation summary so far"));
         assert!(!built.iter().any(|m| m.content == "first question"));
         assert!(built.iter().any(|m| m.content == "second answer"));
     }
@@ -13651,38 +15912,223 @@ mod tests {
     }
 
     #[test]
-    fn full_email_requests_are_detected_and_use_the_latest_result_id() {
-        assert!(asks_for_full_email("veja o e-mail completo da Jorūnė"));
-        assert!(asks_for_full_email("show me the full email"));
-        assert!(!asks_for_full_email("qual foi o assunto do e-mail?"));
-
-        let message = |role, content: &str| ChatMessage {
+    fn a_run_that_only_notified_is_remembered_so_it_is_not_repeated() {
+        let msg = |role, content: &str| ChatMessage {
             role,
             content: content.to_owned(),
             at: None,
             usage: None,
         };
         let history = vec![
-            message(ChatRole::User, "busque os emails da Jorūnė"),
-            message(
-                ChatRole::User,
-                "[tool result]\n1. id=older | From: Jorūnė | Subject: Old | date\n",
+            msg(ChatRole::User, "[routine: Agenda]\nCheck."),
+            msg(
+                ChatRole::Assistant,
+                "Checking your agenda.\n{\"tool\":\"list_events\",\"args\":{}}",
             ),
-            message(ChatRole::Assistant, "Encontrei um e-mail."),
-            message(ChatRole::User, "veja o e-mail completo"),
+            msg(ChatRole::User, "[tool result]\n1. Fornecedores 13:30"),
+            msg(
+                ChatRole::System,
+                &notification_record("New: Fornecedores", "13h30"),
+            ),
+            msg(ChatRole::User, "[routine: Agenda]\nCheck."),
         ];
-        assert_eq!(
-            latest_email_id_before_current_exchange(&history).as_deref(),
-            Some("older")
+        let context = routine_context(&history);
+        let earlier = context
+            .iter()
+            .find(|m| m.content.contains("Fornecedores") && m.role == ChatRole::Assistant)
+            .expect("the earlier notification is in context");
+        assert!(earlier.content.starts_with("(already notified the user)"));
+        // The tool-call lead-in is not taken as that run's result.
+        assert!(
+            !context
+                .iter()
+                .any(|m| m.content.starts_with("Checking your agenda"))
         );
-        assert!(!current_exchange_has_read_email(&history));
+    }
 
-        let mut read = history;
-        read.push(message(
+    #[test]
+    fn direct_email_queries_extract_sender_and_time_window() {
+        let jorune = Notiz::direct_email_query("A Jorune me mandou mais algum email?").unwrap();
+        assert!(jorune.0.contains("from:\"jorune\""));
+        assert!(jorune.0.contains("-in:sent"));
+        let xverum = Notiz::direct_email_query("quais mensagens da Xverum chegaram hoje?").unwrap();
+        assert!(xverum.0.contains("from:\"xverum\""));
+        assert!(xverum.0.contains("after:") && xverum.0.contains("before:"));
+        let reply =
+            Notiz::direct_email_query("quero ver a resposta do ultimo email da jorune").unwrap();
+        assert!(reply.0.contains("from:\"jorune\""));
+        assert_eq!(reply.1, DirectEmailMode::LatestReply);
+        for prompt in [
+            "quero ver o ultimo email da jorune por favor",
+            "Quero ver o último e-mail da Jorune, por favor!",
+        ] {
+            assert_eq!(
+                Notiz::direct_email_query(prompt),
+                Some((
+                    "from:\"jorune\" -in:sent".to_owned(),
+                    DirectEmailMode::LatestReply
+                ))
+            );
+        }
+        assert_eq!(Notiz::direct_email_query("oi"), None);
+        assert_eq!(
+            Notiz::direct_email_query("quero ver o ultimo email da jorune e responder"),
+            None
+        );
+        assert_eq!(
+            Notiz::direct_email_query("me mostre minhas notas de hoje"),
+            None
+        );
+    }
+
+    #[test]
+    fn latest_email_followup_reuses_opened_card_without_send_intent() {
+        let history = vec![
+            ChatMessage::now(ChatRole::User, "quero ver o ultimo email da jorune"),
+            ChatMessage::now(
+                ChatRole::User,
+                "[tool result]\nId: abc\nFrom: Jorune\nTo: me\nSubject: Re: Topic\n\nLatest reply only",
+            ),
+            ChatMessage::now(ChatRole::System, OPENED_EMAIL_CARD),
+            ChatMessage::now(ChatRole::User, "quero apenas a ultima dela por favor"),
+        ];
+        let card = latest_email_followup_card(&history, "quero apenas a ultima dela por favor")
+            .expect("the opened email should answer the follow-up");
+        assert_eq!(card, 2);
+        assert!(current_request_is_read_only_email(&history));
+        assert!(!current_request_is_read_only_email(&[ChatMessage::now(
             ChatRole::User,
-            "[tool result]\nId: full\nFrom: Jorūnė\nSubject: Old\n\nbody",
-        ));
-        assert!(current_exchange_has_read_email(&read));
+            "responda a Jorune e envie o email"
+        )]));
+    }
+
+    #[test]
+    fn latest_email_opens_gmail_without_a_model_and_greeting_does_not_resume_it() {
+        let mut workspace = TestWorkspace::new();
+        let app = &mut workspace.app;
+        app.agent_config = AgentConfig::with_defaults();
+        app.agent_config.providers.clear();
+        let agent = &mut app.agent_config.agents[0];
+        agent.enabled_plugins.push(plugins::GMAIL_ID.to_owned());
+        let agent_id = agent.id;
+        app.chat_agent = Some(agent_id);
+        let gmail = app.agent_config.plugin_mut(plugins::GMAIL_ID);
+        gmail.enabled = true;
+        gmail.accounts = vec![ConnectedAccount::new("work@example.com")];
+
+        let prompt = "quero ver o ultimo email da jorune por favor";
+        app.chat_messages = vec![ChatMessage::now(ChatRole::User, prompt)];
+        // Inspect transitions without polling network tasks or using OAuth.
+        drop(app.start_turn(agent_id));
+        assert_eq!(app.chat_progress_label(), Some("Consulting Gmail…"));
+        drop(app.update(Message::GmailMessageLoaded(
+            agent_id,
+            "work@example.com".into(),
+            Err("Gmail lookup timed out.".into()),
+        )));
+        assert!(app.can_retry_chat(agent_id));
+        drop(app.update(Message::RetryChat(agent_id)));
+        assert_eq!(app.chat_messages.len(), 1);
+        assert_eq!(app.chat_progress_label(), Some("Consulting Gmail…"));
+        drop(app.update(Message::GmailMessageLoaded(
+            agent_id,
+            "work@example.com".into(),
+            Ok(Some((
+                "abc123".into(),
+                "Id: abc123\nFrom: Jorune\nTo: work@example.com\nSubject: Proposal\n\nReply body"
+                    .into(),
+            ))),
+        )));
+        assert_eq!(app.chat_progress_label(), None);
+        assert!(is_opened_email(app.chat_messages.last().unwrap()));
+        assert_eq!(
+            opened_email_fields(&app.chat_messages[2]).unwrap().3,
+            "Reply body"
+        );
+
+        app.chat_input = "oi".into();
+        drop(app.update(Message::SendChat));
+        assert_eq!(app.working_agent, None);
+        assert_eq!(
+            app.chat_messages.last().unwrap().content,
+            "Olá! Como posso ajudar?"
+        );
+        assert!(app.chat_response_issue.is_none());
+    }
+
+    #[test]
+    fn full_email_requests_use_only_an_unambiguous_gmail_result() {
+        let mut history = vec![
+            ChatMessage::now(ChatRole::User, "busque os emails da Jorūnė"),
+            ChatMessage::now(
+                ChatRole::Assistant,
+                r#"{"tool":"search_email","account":"work@example.com","args":{"query":"Jorūnė"}}"#,
+            ),
+            ChatMessage::now(
+                ChatRole::User,
+                "[tool result]\n1. id=abc123 | From: Jorūnė | Subject: Proposal | date\n   Preview...\n",
+            ),
+            ChatMessage::now(ChatRole::Assistant, "Encontrei um e-mail."),
+            ChatMessage::now(ChatRole::User, "veja o e-mail completo"),
+        ];
+        let expected = Some(("abc123".to_owned(), Some("work@example.com".to_owned())));
+        assert_eq!(latest_email_for_full_read(&history, 4), expected);
+        assert_eq!(latest_email_for_full_read(&history[..3], 0), expected);
+        assert_eq!(latest_email_for_full_read(&history[2..], 2), None);
+        history[2]
+            .content
+            .push_str("2. id=def456 | From: Jorūnė | Subject: Another | date\n");
+        assert_eq!(latest_email_for_full_read(&history, 4), None);
+    }
+
+    #[test]
+    fn full_email_fallback_routes_through_chat_once_even_if_the_read_fails() {
+        use notiz_services::agents::{Completion, parse_tool_call};
+        let mut workspace = TestWorkspace::new();
+        let app = &mut workspace.app;
+        app.agent_config = AgentConfig::with_defaults();
+        let agent = &mut app.agent_config.agents[0];
+        agent.enabled_plugins.push(plugins::GMAIL_ID.to_owned());
+        let agent_id = agent.id;
+        app.chat_agent = Some(agent_id);
+        let gmail = app.agent_config.plugin_mut(plugins::GMAIL_ID);
+        gmail.enabled = true;
+        gmail.accounts = vec![
+            plugins::ConnectedAccount::new("personal@example.com"),
+            plugins::ConnectedAccount::new("work@example.com"),
+        ];
+        app.chat_messages = vec![
+            ChatMessage::now(ChatRole::User, "show me the full email"),
+            ChatMessage::now(
+                ChatRole::Assistant,
+                r#"{"tool":"search_email","account":"work@example.com"}"#,
+            ),
+            ChatMessage::now(
+                ChatRole::User,
+                "[tool result]\n1. id=abc123 | From: Jorūnė | Subject: Proposal | date\n",
+            ),
+        ];
+        let prose = "I only have the preview.";
+        let completion = || Completion {
+            content: prose.to_owned(),
+            usage: None,
+        };
+        // Inspect the queued operation without polling it or touching Gmail.
+        drop(app.apply_completion(agent_id, completion(), false));
+        assert!(app.chat_sending);
+        assert_eq!(app.chat_progress_label(), Some("Consulting Gmail…"));
+        assert_eq!(app.tool_depth, 1);
+        let last = app.chat_messages.last().unwrap();
+        assert!(is_internal_message(last));
+        let call = parse_tool_call(&last.content).unwrap();
+        assert_eq!(call.tool, "read_email");
+        assert_eq!(call.arg("id"), "abc123");
+        assert_eq!(call.account.as_deref(), Some("work@example.com"));
+
+        drop(app.update(Message::ToolFinished(agent_id, Err("offline".into()))));
+        drop(app.apply_completion(agent_id, completion(), false));
+        assert_eq!(app.tool_depth, 1);
+        assert_eq!(app.chat_messages.last().unwrap().content, prose);
     }
 
     #[test]
@@ -13748,6 +16194,7 @@ mod tests {
         let mut workspace = TestWorkspace::new();
         let app = &mut workspace.app;
         let agent = Uuid::new_v4();
+        app.chat_agent = Some(agent);
         let sent = PendingTool {
             agent_id: agent,
             plugin_id: "gmail".to_owned(),
@@ -13793,6 +16240,169 @@ mod tests {
     }
 
     #[test]
+    fn an_inbound_call_folds_its_tool_turns_and_reply_into_one_chip() {
+        let msg = |role, content: &str| ChatMessage {
+            role,
+            content: content.to_owned(),
+            at: None,
+            usage: None,
+        };
+        let history = vec![
+            msg(ChatRole::User, "oi"),
+            msg(ChatRole::Assistant, "olá"),
+            msg(ChatRole::User, "(from Nixie) pegue as notas da call"),
+            msg(
+                ChatRole::Assistant,
+                r#"{"tool":"read_notes","account":"a","args":{"id":"x"}}"#,
+            ),
+            msg(ChatRole::User, "[tool result]\nnotas..."),
+            msg(ChatRole::Assistant, "**Título:** Rafael / Gustavo"),
+            msg(ChatRole::User, "e amanhã?"),
+        ];
+        let (end, reply) = call_extent(&history, 2);
+        assert_eq!(end, 6, "the user's own next message is outside the call");
+        assert_eq!(reply.as_deref(), Some("**Título:** Rafael / Gustavo"));
+        // A call still running has no reply yet and runs to the end.
+        let (end, reply) = call_extent(&history[..5], 2);
+        assert_eq!((end, reply), (5, None));
+    }
+
+    #[test]
+    fn an_approval_stays_in_its_own_agents_chat() {
+        let mut workspace = TestWorkspace::new();
+        let app = &mut workspace.app;
+        let pending = |agent: Uuid, body: &str| PendingTool {
+            agent_id: agent,
+            plugin_id: plugins::BRAIN_ID.to_owned(),
+            account_id: Uuid::nil(),
+            account_label: String::new(),
+            call: notiz_services::agents::ToolCall {
+                tool: "create_note".to_owned(),
+                account: None,
+                args: [("body".to_owned(), body.to_owned())].into_iter().collect(),
+            },
+            edited: false,
+        };
+        let (nixie, mailer) = (Uuid::new_v4(), Uuid::new_v4());
+        app.pending_tools
+            .insert(nixie, pending(nixie, "nixie note"));
+        // Mailer is on screen: Nixie's card must not appear or be actionable.
+        app.chat_agent = Some(mailer);
+        let _ = app.update(Message::DraftField("subject", "x".to_owned()));
+        assert!(app.visible_pending().is_none());
+        assert!(app.take_visible_pending().is_none());
+        assert!(!app.pending_tools[&nixie].edited);
+        // A second agent's approval does not overwrite the first.
+        app.pending_tools
+            .insert(mailer, pending(mailer, "mailer note"));
+        assert_eq!(app.pending_tools.len(), 2);
+        // Back on Nixie, its own card and draft body come back.
+        app.chat_agent = Some(nixie);
+        let _ = app.update(Message::ToggleHandoff(0));
+        assert_eq!(
+            app.visible_pending().unwrap().call.arg("body"),
+            "nixie note"
+        );
+        assert_eq!(app.draft_body.text().trim_end(), "nixie note");
+        assert!(app.take_visible_pending().is_some());
+        assert!(app.pending_tools.contains_key(&mailer));
+    }
+
+    #[test]
+    fn a_false_no_access_after_the_soft_nudge_gets_one_firm_retry() {
+        let msg = |role, content: &str| ChatMessage::now(role, content);
+        let mut history = vec![
+            msg(ChatRole::User, "quero meus tickets"),
+            msg(ChatRole::User, TOOL_ACTION_NUDGE),
+        ];
+        assert!(exchange_nudged_without_failure(&history));
+        history.push(msg(ChatRole::User, TOOLS_AVAILABLE_NUDGE));
+        assert!(!exchange_nudged_without_failure(&history), "only once");
+        let failed = vec![
+            msg(ChatRole::User, "quero meus tickets"),
+            msg(ChatRole::User, "[tool result]\nTool error: 401"),
+            msg(ChatRole::User, TOOL_ACTION_NUDGE),
+        ];
+        assert!(
+            !exchange_nudged_without_failure(&failed),
+            "a real failure is genuine"
+        );
+        assert!(claims_tools_unavailable(
+            "No momento, não consigo consultar a lista de tarefas do ClickUp nesta conversa."
+        ));
+    }
+
+    #[test]
+    fn a_teammate_reply_never_passes_raw_tool_json_upstream() {
+        let reply = "Vou ler o segundo.\n\n{\"tool\":\"read_notes\",\"args\":{\"doc_id\":\"x\"}}";
+        assert_eq!(prose_without_tool_call(reply), "Vou ler o segundo.");
+        assert!(prose_without_tool_call("{\"tool\":\"read_notes\"}").starts_with("(No final"));
+    }
+
+    #[test]
+    fn routines_missed_while_closed_each_run_once_in_turn() {
+        let mut workspace = TestWorkspace::new();
+        let app = &mut workspace.app;
+        let agent = Uuid::new_v4();
+        app.agent_config.agents.push(Agent {
+            id: agent,
+            name: "Tester".to_owned(),
+            provider_id: Uuid::nil(),
+            model: String::new(),
+            role: String::new(),
+            icon: "0".to_owned(),
+            color: String::new(),
+            memory_enabled: false,
+            enabled_plugins: Vec::new(),
+            team_id: None,
+            can_delegate: false,
+            private_computer: false,
+        });
+        let now = chrono::Utc::now().timestamp();
+        let routine = |title: &str, next_run| notiz_services::agents::Routine {
+            id: Uuid::new_v4(),
+            agent_id: agent,
+            title: title.to_owned(),
+            prompt: "check".to_owned(),
+            every_minutes: 60,
+            daily_hours: Vec::new(),
+            enabled: true,
+            next_run,
+        };
+        // Both missed several hourly slots while the app was closed.
+        let (a, b) = (routine("A", now - 5 * 3600), routine("B", now - 3 * 3600));
+        let (a_id, b_id) = (a.id, b.id);
+        app.agent_config.routines = vec![a, b];
+        // Pretend the agent loop is busy so the queue is observable.
+        app.working_agent = Some(Uuid::new_v4());
+        let _ = app.due_routines();
+        let _ = app.due_routines();
+        assert_eq!(
+            app.routine_queue
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![a_id, b_id],
+            "each missed routine is queued exactly once"
+        );
+        assert!(app.routine_queue.iter().all(|(_, missed)| missed.is_some()));
+        assert!(app.agent_config.routines.iter().all(|r| r.next_run > now));
+        // Free again: the first runs, flagged as a catch-up, the second waits.
+        app.working_agent = None;
+        app.chat_agent = Some(agent);
+        let _ = app.due_routines();
+        assert_eq!(app.routine_queue.len(), 1);
+        let prompt = &app
+            .chat_messages
+            .iter()
+            .rfind(|m| m.content.starts_with("[routine:"))
+            .expect("routine prompt in the transcript")
+            .content;
+        assert!(prompt.starts_with("[routine: A]"), "{prompt}");
+        assert!(prompt.contains("Catch-up run"), "{prompt}");
+    }
+
+    #[test]
     fn sending_a_new_message_discards_a_pending_draft_without_a_visible_bubble() {
         let mut workspace = TestWorkspace::new();
         let app = &mut workspace.app;
@@ -13813,20 +16423,23 @@ mod tests {
         });
         app.chat_agent = Some(agent);
         // A draft email is sitting in the approval card.
-        app.pending_tool = Some(PendingTool {
-            agent_id: agent,
-            plugin_id: "gmail".to_owned(),
-            account_id: Uuid::nil(),
-            account_label: "me@example.com".to_owned(),
-            call: notiz_services::agents::ToolCall {
-                tool: "send_email".to_owned(),
-                account: None,
-                args: [("to".to_owned(), "x@y.z".to_owned())]
-                    .into_iter()
-                    .collect(),
+        app.pending_tools.insert(
+            agent,
+            PendingTool {
+                agent_id: agent,
+                plugin_id: "gmail".to_owned(),
+                account_id: Uuid::nil(),
+                account_label: "me@example.com".to_owned(),
+                call: notiz_services::agents::ToolCall {
+                    tool: "send_email".to_owned(),
+                    account: None,
+                    args: [("to".to_owned(), "x@y.z".to_owned())]
+                        .into_iter()
+                        .collect(),
+                },
+                edited: false,
             },
-            edited: false,
-        });
+        );
         // The user edits the draft in place before asking for a refinement.
         let _ = app.update(Message::DraftField("subject", "Hand-written".to_owned()));
         app.draft_body = text_editor::Content::with_text("old");
@@ -13836,7 +16449,7 @@ mod tests {
             text_editor::Edit::Insert('!'),
         )));
         {
-            let pending = app.pending_tool.as_ref().unwrap();
+            let pending = app.pending_tools.get(&agent).unwrap();
             assert!(pending.edited);
             assert_eq!(pending.call.arg("subject"), "Hand-written");
             assert_eq!(pending.call.arg("body"), "old!");
@@ -13845,7 +16458,7 @@ mod tests {
         app.chat_input = "make it shorter".to_owned();
         let _ = app.update(Message::SendChat);
         // The stale card is gone and nothing is left awaiting approval.
-        assert!(app.pending_tool.is_none());
+        assert!(app.pending_tools.is_empty());
         // The hand edits reach the model (internally, not as a bubble) so it
         // refines the user's version.
         assert!(app.chat_messages.iter().any(|m| {

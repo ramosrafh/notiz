@@ -168,6 +168,12 @@ pub fn builtin() -> Vec<PluginSpec> {
                     "set_tags",
                     "Set a note's tags (requires approval). args: id/title, tags (comma-separated).",
                 ),
+                ToolSpec::write(
+                    "move_note",
+                    "Move a note to another folder, keeping its id and links; the folder is \
+                     created if missing — never copy a note to move it (requires approval). \
+                     args: id/title, folder (e.g. \"driva/calls\", or \"root\").",
+                ),
                 ToolSpec::read(
                     "remember",
                     "Save a durable fact to shared cross-agent memory (runs immediately). Use \
@@ -253,6 +259,12 @@ pub fn builtin() -> Vec<PluginSpec> {
                 ToolSpec::read(
                     "list_tasks",
                     "List tasks in a ClickUp list by list_id (args: list_id).",
+                ),
+                ToolSpec::read(
+                    "my_tasks",
+                    "Open tasks assigned to me (the connected user). Use for \"my tickets\", \
+                     \"assigned to me\", \"sou responsável\". args: list_id (optional id or list \
+                     URL), max.",
                 ),
                 ToolSpec::read(
                     "search_tasks",

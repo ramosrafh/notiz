@@ -609,3 +609,39 @@ pub fn badge(color: Color) -> container::Style {
         ..container::Style::default()
     }
 }
+
+/// Borderless input for fields that sit inside their own framed container.
+pub fn bare_input(_theme: &Theme, _status: text_input::Status) -> text_input::Style {
+    text_input::Style {
+        background: Background::Color(Color::TRANSPARENT),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 0.0.into(),
+        },
+        icon: MUTED,
+        placeholder: DISABLED,
+        value: TEXT,
+        selection: Color::from_rgba(1.0, 0.78, 0.60, 0.45),
+    }
+}
+
+/// The chat composer: the [`pill_input`] look for a multiline editor (a softer
+/// radius so it still reads well once it grows to several lines).
+pub fn composer_editor(
+    _theme: &Theme,
+    status: iced::widget::text_editor::Status,
+) -> iced::widget::text_editor::Style {
+    let focused = matches!(status, iced::widget::text_editor::Status::Focused { .. });
+    iced::widget::text_editor::Style {
+        background: Background::Color(SURFACE),
+        border: Border {
+            color: if focused { INDIGO } else { BORDER },
+            width: 1.0,
+            radius: 22.0.into(),
+        },
+        placeholder: DISABLED,
+        value: TEXT,
+        selection: Color::from_rgba(1.0, 0.78, 0.60, 0.45),
+    }
+}

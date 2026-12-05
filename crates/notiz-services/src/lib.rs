@@ -273,6 +273,27 @@ impl AppServices {
         })
     }
 
+    pub fn rename_folder(&self, source: &str, name: &str) -> Result<FolderMutationResult> {
+        let folder = self.vault.rename_folder(source, name)?;
+        Ok(FolderMutationResult {
+            folder,
+            snapshot: self.current_snapshot()?,
+        })
+    }
+
+    /// Renames a note from the tree; the Markdown file follows the new title.
+    pub fn rename_note(&self, id: Uuid, title: &str) -> Result<MutationResult> {
+        let mut note = self.vault.load_note(id)?;
+        note.title = normalize_title(title);
+        note.updated_at = chrono::Utc::now();
+        self.vault.save_note(&mut note)?;
+        let backlinks = self.vault.backlinks(note.id)?;
+        Ok(MutationResult {
+            context: NoteContext { note, backlinks },
+            snapshot: self.current_snapshot()?,
+        })
+    }
+
     pub fn move_note(&self, id: Uuid, folder: &str) -> Result<MutationResult> {
         let note = self.vault.move_note(id, folder)?;
         let backlinks = self.vault.backlinks(id)?;

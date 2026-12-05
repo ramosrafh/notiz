@@ -229,16 +229,45 @@ impl Vault {
         }
         let name = source.file_name().ok_or(Error::InvalidPath)?;
         let destination = destination_parent.join(name);
-        let source_absolute = self.root.join(&source);
-        let destination_absolute = self.root.join(&destination);
+        self.relocate_folder(&source, &destination)
+    }
+
+    /// Renames a folder in place (same parent), keeping note ids, order and
+    /// links. Returns the new folder path.
+    pub fn rename_folder(&self, source: &str, new_name: &str) -> Result<String> {
+        let source = validate_folder_path(source)?;
+        let new_name = new_name.trim();
+        if source.as_os_str().is_empty()
+            || new_name.is_empty()
+            || new_name.contains(['/', '\\'])
+            || new_name.starts_with('.')
+        {
+            return Err(Error::InvalidPath);
+        }
+        let destination = source
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .join(new_name);
+        let destination = validate_folder_path(&path_text(&destination)?)?;
+        if destination == source {
+            return path_text(&source);
+        }
+        self.relocate_folder(&source, &destination)
+    }
+
+    fn relocate_folder(&self, source: &Path, destination: &Path) -> Result<String> {
+        let source_absolute = self.root.join(source);
+        let destination_absolute = self.root.join(destination);
         if destination_absolute.exists() {
             return Err(Error::PathExists(destination.display().to_string()));
         }
-        fs::create_dir_all(self.root.join(&destination_parent))?;
+        if let Some(parent) = destination_absolute.parent() {
+            fs::create_dir_all(parent)?;
+        }
         fs::rename(&source_absolute, &destination_absolute)?;
 
-        let source_text = path_text(&source)?;
-        let destination_text = path_text(&destination)?;
+        let source_text = path_text(source)?;
+        let destination_text = path_text(destination)?;
         let mut connection = self.connect()?;
         let transaction = connection.transaction()?;
         let indexed = {
@@ -1250,6 +1279,27 @@ mod tests {
         assert_eq!(loaded.relative_path, "Archive/Project/roadmap.md");
         assert!(root.join("Archive/Project/roadmap.md").exists());
         assert!(!root.join("Work/Project").exists());
+        cleanup(&root, &index);
+    }
+
+    #[test]
+    fn renaming_a_folder_keeps_ids_and_rejects_collisions() {
+        let (root, index) = temporary_vault();
+        let vault = Vault::open(&root, &index).expect("vault should open");
+        vault.create_folder("Work/Project").expect("project");
+        vault.create_folder("Work/Taken").expect("taken");
+        let note = vault
+            .create_note_in("Roadmap", "Work/Project")
+            .expect("note");
+        let renamed = vault
+            .rename_folder("Work/Project", "Launch")
+            .expect("rename folder");
+        assert_eq!(renamed, "Work/Launch");
+        let loaded = vault.load_note(note.id).expect("same note id");
+        assert_eq!(loaded.relative_path, "Work/Launch/roadmap.md");
+        assert!(vault.rename_folder("Work/Launch", "Taken").is_err());
+        assert!(vault.rename_folder("Work/Launch", "a/b").is_err());
+        assert!(root.join("Work/Launch/roadmap.md").exists());
         cleanup(&root, &index);
     }
 }

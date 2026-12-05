@@ -103,7 +103,11 @@ impl Document {
 
             match event {
                 Event::Start(tag) => match tag {
-                    Tag::Heading { level, .. } => style.heading = Some(heading_level(level)),
+                    Tag::Heading { level, .. } => {
+                        // A heading opens a section: a full blank line above it...
+                        document.newlines(2);
+                        style.heading = Some(heading_level(level));
+                    }
                     Tag::Strong => style.strong = true,
                     Tag::Emphasis => style.emphasis = true,
                     Tag::Strikethrough => style.strikethrough = true,
@@ -111,19 +115,30 @@ impl Document {
                     Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
                         style.link = Some(dest_url.into_string());
                     }
-                    Tag::List(start) => lists.push(ListState { next: start }),
+                    Tag::List(start) => {
+                        // A nested list starts on its own line, below its parent item.
+                        if !lists.is_empty() {
+                            if let Some(pending) = pending_item.take() {
+                                document.push_plain(pending);
+                            }
+                            document.newlines(1);
+                        }
+                        lists.push(ListState { next: start });
+                    }
                     Tag::Item => {
-                        let indent = "  ".repeat(lists.len().saturating_sub(1));
+                        document.newlines(1);
+                        let depth = lists.len().saturating_sub(1);
+                        let indent = "\u{2003}\u{2003}".repeat(depth);
                         let marker = if let Some(list) = lists.last_mut() {
                             if let Some(next) = list.next.as_mut() {
                                 let marker = format!("{next}. ");
                                 *next += 1;
                                 marker
                             } else {
-                                "• ".to_owned()
+                                bullet(depth).to_owned()
                             }
                         } else {
-                            "• ".to_owned()
+                            bullet(depth).to_owned()
                         };
                         // Defer emitting the marker: a TaskListMarker may replace it.
                         pending_item = Some(format!("{indent}{marker}"));
@@ -146,7 +161,9 @@ impl Document {
                 Event::End(tag) => match tag {
                     TagEnd::Paragraph => document.newlines(2),
                     TagEnd::Heading(_) => {
-                        document.newlines(2);
+                        // ...and only its own (taller) line below, so the title
+                        // sits with the content it introduces.
+                        document.newlines(1);
                         style.heading = None;
                     }
                     TagEnd::Item => {
@@ -168,7 +185,8 @@ impl Document {
                     TagEnd::Link | TagEnd::Image => style.link = None,
                     TagEnd::List(_) => {
                         lists.pop();
-                        document.newlines(1);
+                        // A finished top-level list is a block: leave a gap after it.
+                        document.newlines(if lists.is_empty() { 2 } else { 1 });
                     }
                     TagEnd::FootnoteDefinition
                     | TagEnd::DefinitionListDefinition
@@ -206,7 +224,8 @@ impl Document {
                 Event::FootnoteReference(label) => {
                     document.push_muted(format!("[{label}]"));
                 }
-                Event::SoftBreak => document.push_plain(" "),
+                // Like Obsidian: a single newline in the source is a line break.
+                Event::SoftBreak => document.push_plain("\n"),
                 Event::HardBreak => document.newlines(1),
                 Event::Rule => {
                     document.push_muted("────────────────────────────────");
@@ -293,7 +312,9 @@ impl Document {
         self.push(text, &SpanStyle::default());
     }
 
-    /// Renders a table as aligned monospace columns so headers and rows line up.
+    /// Renders a table as aligned monospace columns. Long cells wrap inside
+    /// their own column (word-wise) instead of spilling under the next one, so
+    /// the frame stays intact at any preview width.
     fn push_table(&mut self, data: &TableData) {
         let columns = data
             .header
@@ -312,17 +333,20 @@ impl Document {
         for row in &data.rows {
             measure(row);
         }
-
-        let pad = |cells: &[String]| {
-            (0..columns)
-                .map(|index| {
-                    let cell = cells.get(index).map(String::as_str).unwrap_or("");
-                    let width = widths[index];
-                    let gap = width - cell.chars().count();
-                    format!("{cell}{}", " ".repeat(gap))
-                })
-                .collect::<Vec<_>>()
-        };
+        // Keep the grid within ~TABLE_BUDGET characters: shrink the widest
+        // columns first (never below MIN_COLUMN) so short columns stay intact.
+        let frame = 3 * columns + 1;
+        while widths.iter().sum::<usize>() + frame > TABLE_BUDGET {
+            let (index, &widest) = widths
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, width)| **width)
+                .expect("at least one column");
+            if widest <= MIN_COLUMN {
+                break;
+            }
+            widths[index] = widest - 1;
+        }
 
         let mono = SpanStyle {
             mono: true,
@@ -354,28 +378,50 @@ impl Document {
                 strong: true,
                 ..mono.clone()
             };
-            self.push_row(&pad(&data.header), &header, &muted_mono);
+            self.push_row(&data.header, &widths, &header, &muted_mono);
             self.push(border("├", "┼", "┤"), &muted_mono);
             self.push_plain("\n");
         }
-        for row in &data.rows {
-            self.push_row(&pad(row), &mono, &muted_mono);
+        for (index, row) in data.rows.iter().enumerate() {
+            if index > 0 {
+                // A light rule between rows keeps wrapped rows readable.
+                self.push(border("├", "┼", "┤"), &muted_mono);
+                self.push_plain("\n");
+            }
+            self.push_row(row, &widths, &mono, &muted_mono);
         }
         self.push(border("└", "┴", "┘"), &muted_mono);
         self.newlines(2);
     }
 
-    /// Emits one framed table row: `│ col │ col │` with cells padded already.
-    fn push_row(&mut self, cells: &[String], cell_style: &SpanStyle, frame: &SpanStyle) {
-        self.push("│ ", frame);
-        for (index, cell) in cells.iter().enumerate() {
-            if index > 0 {
-                self.push(" │ ", frame);
+    /// Emits one framed table row, wrapping each cell to its column width so a
+    /// row may span several visual lines: `│ col │ col │`.
+    fn push_row(
+        &mut self,
+        cells: &[String],
+        widths: &[usize],
+        cell_style: &SpanStyle,
+        frame: &SpanStyle,
+    ) {
+        let wrapped: Vec<Vec<String>> = widths
+            .iter()
+            .enumerate()
+            .map(|(index, &width)| wrap_cell(cells.get(index).map_or("", String::as_str), width))
+            .collect();
+        let height = wrapped.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        for line in 0..height {
+            self.push("│ ", frame);
+            for (index, &width) in widths.iter().enumerate() {
+                if index > 0 {
+                    self.push(" │ ", frame);
+                }
+                let part = wrapped[index].get(line).map_or("", String::as_str);
+                let gap = width.saturating_sub(part.chars().count());
+                self.push(format!("{part}{}", " ".repeat(gap)), cell_style);
             }
-            self.push(cell.clone(), cell_style);
+            self.push(" │", frame);
+            self.push_plain("\n");
         }
-        self.push(" │", frame);
-        self.push_plain("\n");
     }
 
     fn push_muted(&mut self, text: impl Into<String>) {
@@ -389,6 +435,10 @@ impl Document {
     }
 
     fn newlines(&mut self, count: usize) {
+        // Nothing to separate at the very top of the document.
+        if self.spans.is_empty() {
+            return;
+        }
         let trailing = self.spans.last().map_or(0, |span| {
             span.text.chars().rev().take_while(|c| *c == '\n').count()
         });
@@ -476,6 +526,15 @@ fn styled_span(
     result
 }
 
+/// Bullet glyph per nesting depth so sub-items read as sub-items.
+fn bullet(depth: usize) -> &'static str {
+    match depth % 3 {
+        0 => "•  ",
+        1 => "◦  ",
+        _ => "▪  ",
+    }
+}
+
 fn heading_level(level: HeadingLevel) -> u8 {
     match level {
         HeadingLevel::H1 => 1,
@@ -485,6 +544,49 @@ fn heading_level(level: HeadingLevel) -> u8 {
         HeadingLevel::H5 => 5,
         HeadingLevel::H6 => 6,
     }
+}
+
+/// Upper bound, in characters, for a table's total width (frame included).
+/// Wider tables wrap their longest columns; ~80 fits a split preview pane.
+const TABLE_BUDGET: usize = 80;
+/// A column is never squeezed narrower than this when fitting the budget.
+const MIN_COLUMN: usize = 12;
+
+/// Word-wraps a cell to `width` characters (hard-splitting overlong words).
+fn wrap_cell(cell: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in cell.split_whitespace() {
+        let mut word: Vec<char> = word.chars().collect();
+        loop {
+            let used = current.chars().count();
+            let needed = if used == 0 {
+                word.len()
+            } else {
+                used + 1 + word.len()
+            };
+            if needed <= width {
+                if used > 0 {
+                    current.push(' ');
+                }
+                current.extend(word.iter());
+                break;
+            }
+            if used > 0 {
+                lines.push(std::mem::take(&mut current));
+                continue;
+            }
+            // A single word longer than the column: split it.
+            let rest = word.split_off(width);
+            lines.push(word.iter().collect());
+            word = rest;
+        }
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
 }
 
 /// Font size, in pixels, used for each heading level in the preview.
@@ -514,6 +616,28 @@ mod tests {
         assert!(text.contains("│"));
         assert!(text.contains("one"));
         assert!(text.contains("two"));
+    }
+
+    #[test]
+    fn long_table_cells_wrap_inside_their_column() {
+        let long = "Enviar a lista de clientes da VR Software, para viabilizar a análise conjunta com o time";
+        let document = Document::parse(&format!(
+            "| Responsável | Ação |\n|---|---|\n| Lucas Raduy | {long} |"
+        ));
+        let text = document
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect::<String>();
+        let rows: Vec<&str> = text.lines().filter(|l| l.starts_with('│')).collect();
+        // The long cell spans several lines, every line keeps the full frame.
+        assert!(rows.len() >= 3, "{text}");
+        let width = rows[0].chars().count();
+        assert!(width <= super::TABLE_BUDGET);
+        for row in &rows {
+            assert_eq!(row.chars().count(), width, "{row}");
+            assert!(row.ends_with('│'));
+        }
     }
 
     #[test]
@@ -560,5 +684,36 @@ mod tests {
             .map(|span| span.text.as_str())
             .collect::<String>();
         assert!(text.contains("First paragraph.\n\nSecond paragraph."));
+    }
+
+    fn plain(markdown: &str) -> String {
+        Document::parse(markdown)
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn nested_lists_and_single_newlines_keep_their_own_lines() {
+        let text = plain(
+            "# Telefones\n\n- Ingestão\n    - Ver outros\nP3e - Check\nP4 - Mailbox\n- Linkedin\n    - 321k\n    - 174k\n",
+        );
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines[0], "Telefones");
+        assert!(lines[1].starts_with("•") && lines[1].contains("Ingestão"));
+        // The sub-item sits on its own, indented line with a different bullet.
+        assert!(lines[2].contains("◦") && lines[2].contains("Ver outros"));
+        assert!(lines[2].starts_with('\u{2003}'));
+        // Lazy continuation lines are not glued onto the item.
+        assert!(lines.iter().any(|l| l.trim() == "P3e - Check"));
+        assert!(lines.iter().any(|l| l.trim() == "P4 - Mailbox"));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("•") && l.contains("Linkedin"))
+        );
+        assert!(lines.iter().any(|l| l.contains("◦") && l.contains("174k")));
+        assert!(!text.starts_with('\n'));
     }
 }

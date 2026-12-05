@@ -16,6 +16,15 @@ const GMAIL_BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 const CALENDAR_BASE: &str = "https://www.googleapis.com/calendar/v3/calendars/primary";
 const DRIVE_BASE: &str = "https://www.googleapis.com/drive/v3/files";
 
+/// Google calls must fail visibly instead of leaving an agent "running".
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(45))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 /// Runs any Gmail/Calendar tool call and returns a human-readable result that
 /// is fed back to the model (for read tools) or shown as the outcome of an
 /// approved write. The caller is responsible for the approval gate: write tools
@@ -45,7 +54,7 @@ pub async fn run_tool(
         }
         "list_events" => {
             let days_back = call.arg("days_back").parse::<i64>().unwrap_or(7);
-            list_events(&config, account_id, max, days_back).await
+            list_events(&config, account_id, max, days_back, call.arg("query")).await
         }
         "read_notes" => read_notes(&config, account_id, call.arg("doc_id")).await,
         "create_event" => {
@@ -79,6 +88,8 @@ struct MessageRef {
 struct Message {
     #[serde(default, rename = "threadId")]
     thread_id: String,
+    #[serde(default, rename = "internalDate")]
+    internal_date: String,
     #[serde(default)]
     snippet: String,
     #[serde(default)]
@@ -151,7 +162,7 @@ pub async fn search_email(
     max: usize,
 ) -> AgentResult<String> {
     let token = oauth::access_token(config, account_id).await?;
-    let client = reqwest::Client::new();
+    let client = http_client();
     let max = max.clamp(1, 20);
     let mut url = format!("{GMAIL_BASE}/messages?maxResults={max}");
     if !query.trim().is_empty() {
@@ -201,19 +212,118 @@ pub async fn search_email(
     Ok(out)
 }
 
+/// Opens the newest threaded reply among recent sender matches.
+pub async fn latest_email_reply(
+    config: &OAuthConfig,
+    account_id: Uuid,
+    query: &str,
+) -> AgentResult<Option<(String, String)>> {
+    use futures::{StreamExt, TryStreamExt};
+
+    let token = oauth::access_token(config, account_id).await?;
+    let client = http_client();
+    let list: MessageList = get_json(
+        &client,
+        &format!("{GMAIL_BASE}/messages?maxResults=10&q={}", urlencode(query)),
+        &token,
+    )
+    .await?;
+    let candidates: Vec<_> = futures::stream::iter(list.messages)
+        .map(|reference| {
+            let (client, token) = (&client, &token);
+            async move {
+                let message: Message = get_json(
+                    client,
+                    &format!("{GMAIL_BASE}/messages/{}?format=metadata&metadataHeaders=In-Reply-To&metadataHeaders=References", reference.id),
+                    token,
+                )
+                .await?;
+                Ok::<_, AgentError>((reference.id, message))
+            }
+        })
+        .buffered(5)
+        .try_collect()
+        .await?;
+    let Some((id, _)) = newest_threaded_reply(candidates) else {
+        return Ok(None);
+    };
+    let body = fetch_email(&client, &token, &id, EmailBody::ReplyOnly).await?;
+    Ok(Some((id, body)))
+}
+
+/// Drops the quoted conversation in common top-posted replies without treating
+/// inline quotes (or ordinary text containing "wrote:") as the end of the reply.
+fn trim_quoted_reply(body: &str) -> &str {
+    let mut offset = 0;
+    for line in body.split_inclusive('\n') {
+        let marker = line.trim().to_ascii_lowercase();
+        if matches!(
+            marker.as_str(),
+            "-----original message-----" | "-----mensagem original-----"
+        ) || (marker.starts_with("on ") && marker.ends_with(" wrote:"))
+            || (marker.starts_with("em ") && marker.ends_with(" escreveu:"))
+        {
+            return body[..offset].trim_end();
+        }
+        offset += line.len();
+    }
+
+    // Some clients send just a trailing `>` block, with no attribution line.
+    let mut end = body.len();
+    for line in body.split_inclusive('\n').rev() {
+        if line.trim().is_empty() || line.trim_start().starts_with('>') {
+            end -= line.len();
+        } else {
+            break;
+        }
+    }
+    body[..end].trim_end()
+}
+
+fn newest_threaded_reply(candidates: Vec<(String, Message)>) -> Option<(String, Message)> {
+    candidates
+        .into_iter()
+        .filter(|(_, message)| {
+            message.payload.headers.iter().any(|header| {
+                !header.value.trim().is_empty()
+                    && (header.name.eq_ignore_ascii_case("In-Reply-To")
+                        || header.name.eq_ignore_ascii_case("References"))
+            })
+        })
+        .max_by_key(|(_, message)| message.internal_date.parse::<i64>().unwrap_or_default())
+}
+
 /// Reads a single message by id: headers plus the full decoded body. Gmail's
 /// `snippet` is only a ~200-char teaser cut mid-sentence, so we fetch
 /// `format=full` and decode the actual MIME body (plain text preferred, HTML
 /// stripped as a fallback), bounded so a huge email can't blow up the context.
 pub async fn read_email(config: &OAuthConfig, account_id: Uuid, id: &str) -> AgentResult<String> {
     let token = oauth::access_token(config, account_id).await?;
-    let client = reqwest::Client::new();
+    fetch_email(&http_client(), &token, id, EmailBody::Full).await
+}
+
+#[derive(Clone, Copy)]
+enum EmailBody {
+    Full,
+    ReplyOnly,
+}
+
+async fn fetch_email(
+    client: &reqwest::Client,
+    token: &str,
+    id: &str,
+    view: EmailBody,
+) -> AgentResult<String> {
     let message: Message = get_json(
-        &client,
+        client,
         &format!("{GMAIL_BASE}/messages/{id}?format=full"),
-        &token,
+        token,
     )
     .await?;
+    Ok(format_email(id, &message, view))
+}
+
+fn format_email(id: &str, message: &Message, view: EmailBody) -> String {
     let header = |name: &str| {
         message
             .payload
@@ -228,6 +338,9 @@ pub async fn read_email(config: &OAuthConfig, account_id: Uuid, id: &str) -> Age
     if body.is_empty() {
         body = message.snippet.trim().to_owned();
     }
+    if matches!(view, EmailBody::ReplyOnly) {
+        body = trim_quoted_reply(&body).to_owned();
+    }
     // Keep the payload bounded so a huge email doesn't blow up the context.
     const MAX: usize = 8000;
     if body.len() > MAX {
@@ -237,7 +350,7 @@ pub async fn read_email(config: &OAuthConfig, account_id: Uuid, id: &str) -> Age
         }
         body = format!("{}\n…(truncated)", &body[..end]);
     }
-    Ok(format!(
+    format!(
         "Id: {id}\nFrom: {}\nTo: {}\nCc: {}\nDate: {}\nSubject: {}\n\n{}",
         header("From"),
         header("To"),
@@ -245,7 +358,7 @@ pub async fn read_email(config: &OAuthConfig, account_id: Uuid, id: &str) -> Age
         header("Date"),
         header("Subject"),
         body,
-    ))
+    )
 }
 
 /// An outgoing email. `reply_to` is the Gmail id of the message being answered:
@@ -276,7 +389,7 @@ pub async fn reply_context(
     id: &str,
 ) -> AgentResult<ReplyContext> {
     let token = oauth::access_token(config, account_id).await?;
-    let client = reqwest::Client::new();
+    let client = http_client();
     let message: Message = get_json(
         &client,
         &format!(
@@ -381,7 +494,7 @@ pub async fn send_email(
         (subject, _) => subject.to_owned(),
     };
     let token = oauth::access_token(config, account_id).await?;
-    let client = reqwest::Client::new();
+    let client = http_client();
     let raw = build_raw(email, &to, &subject, ctx.as_ref());
     let mut payload = serde_json::json!({ "raw": base64url(raw.as_bytes()) });
     if let Some(ctx) = &ctx
@@ -470,18 +583,23 @@ pub async fn list_events(
     account_id: Uuid,
     max: usize,
     days_back: i64,
+    query: &str,
 ) -> AgentResult<String> {
     let token = oauth::access_token(config, account_id).await?;
-    let client = reqwest::Client::new();
+    let client = http_client();
     let max = max.clamp(1, 20);
     // Include recent past events (default a week back) so finished meetings —
     // and their attached notes — are reachable, not just the upcoming agenda.
     let days_back = days_back.clamp(0, 60);
     let time_min = (chrono::Utc::now() - chrono::Duration::days(days_back)).to_rfc3339();
-    let url = format!(
+    let mut url = format!(
         "{CALENDAR_BASE}/events?maxResults={max}&singleEvents=true&orderBy=startTime&timeMin={}",
         urlencode(&time_min)
     );
+    // Free-text filter (title, description, attendees) to find one past call.
+    if !query.trim().is_empty() {
+        url.push_str(&format!("&q={}", urlencode(query.trim())));
+    }
     let list: EventList = get_json(&client, &url, &token).await?;
     if list.items.is_empty() {
         return Ok("No events in that range.".to_owned());
@@ -537,6 +655,18 @@ pub async fn list_events(
     Ok(out)
 }
 
+/// `https://docs.google.com/document/d/<id>/edit…` or `…/file/d/<id>/…` → `<id>`.
+fn doc_id_from(input: &str) -> String {
+    let input = input.trim();
+    let mut parts = input.split(['/', '?', '#']);
+    while let Some(part) = parts.next() {
+        if part == "d" {
+            return parts.next().unwrap_or_default().to_owned();
+        }
+    }
+    input.to_owned()
+}
+
 /// Reads a meeting's attached Google Doc as plain text, exporting it via the
 /// Drive API. `doc_id` is the attachment's `fileId` surfaced by `list_events`.
 pub async fn read_notes(
@@ -544,11 +674,14 @@ pub async fn read_notes(
     account_id: Uuid,
     doc_id: &str,
 ) -> AgentResult<String> {
-    if doc_id.trim().is_empty() {
+    // Accept a pasted Docs/Drive URL as well as a bare file id.
+    let doc_id = doc_id_from(doc_id);
+    let doc_id = doc_id.as_str();
+    if doc_id.is_empty() {
         return Err(AgentError::Config("missing doc_id".to_owned()));
     }
     let token = oauth::access_token(config, account_id).await?;
-    let client = reqwest::Client::new();
+    let client = http_client();
     // Export the Google Doc as plain text; Drive renders Docs → text for us.
     let url = format!(
         "{DRIVE_BASE}/{}/export?mimeType=text/plain",
@@ -581,7 +714,7 @@ pub async fn create_event(
     end: &str,
 ) -> AgentResult<String> {
     let token = oauth::access_token(config, account_id).await?;
-    let client = reqwest::Client::new();
+    let client = http_client();
     let payload = serde_json::json!({
         "summary": summary,
         "start": { "dateTime": start },
@@ -809,6 +942,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn notes_doc_id_is_read_from_docs_and_drive_urls() {
+        assert_eq!(
+            doc_id_from(
+                "https://docs.google.com/document/d/12oyQb-9dF/edit?usp=meet_tnfm_calendar"
+            ),
+            "12oyQb-9dF"
+        );
+        assert_eq!(
+            doc_id_from("https://drive.google.com/file/d/1qoSa9F/view"),
+            "1qoSa9F"
+        );
+        assert_eq!(doc_id_from(" 12oyQb-9dF "), "12oyQb-9dF");
+    }
+
+    #[test]
     fn replies_are_threaded_with_cc_and_encoded_subjects() {
         let email = OutgoingEmail {
             to: "fabiano@gasmig.com.br",
@@ -878,6 +1026,38 @@ mod tests {
         let encoded = base64url(b"Hello, world!");
         let wrapped = format!("{}\n{}==", &encoded[..4], &encoded[4..]);
         assert_eq!(base64url_decode(&wrapped), b"Hello, world!");
+    }
+
+    #[test]
+    fn latest_reply_body_drops_quoted_conversation() {
+        let reply = "Atualização importante.\n> Uma citação comentada\nSegue a resposta.";
+        let history = "On Thu, Nov 27, 2026 at 1:00 PM Someone wrote:\nMensagem anterior";
+        let body = format!("{reply}\n\n{history}");
+        let message = Message {
+            thread_id: String::new(),
+            internal_date: String::new(),
+            snippet: String::new(),
+            payload: Payload {
+                mime_type: "text/plain".into(),
+                body: PartBody {
+                    data: base64url(body.as_bytes()),
+                },
+                ..Payload::default()
+            },
+        };
+        let latest = format_email("abc", &message, EmailBody::ReplyOnly);
+        assert_eq!(latest.split_once("\n\n").unwrap().1, reply);
+        assert!(format_email("abc", &message, EmailBody::Full).ends_with(&body));
+
+        let body =
+            "Resposta curta.\r\n\r\nEm 27 de novembro, alguém escreveu:\r\nMensagem anterior";
+        assert_eq!(trim_quoted_reply(body), "Resposta curta.");
+        let body = "Resposta curta.\n\n-----Original Message-----\nFrom: someone@example.com";
+        assert_eq!(trim_quoted_reply(body), "Resposta curta.");
+        assert_eq!(
+            trim_quoted_reply("Resposta curta.\n\n> Mensagem anterior\n"),
+            "Resposta curta."
+        );
     }
 
     #[test]
